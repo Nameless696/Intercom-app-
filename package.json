@@ -1,0 +1,10 @@
+{
+  "name": "ride-voice-prototype",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Two-person motorcycle voice chat browser prototype",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}

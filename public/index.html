@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111416">
+  <title>Ride Voice</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <header><span class="mark">RV</span><span>RIDE VOICE</span><small>PROTOTYPE</small></header>
+    <section class="intro"><p class="eyebrow">RIDER COMMUNICATION</p><h1>Ride together.</h1><p>Two phones. One voice channel.</p></section>
+    <section class="panel">
+      <div class="status"><i id="dot"></i><span id="status">Ready to connect</span></div>
+      <button id="create">Create a ride</button>
+      <div class="divider">OR JOIN</div>
+      <form id="joinForm"><label for="code">Ride code</label><div class="row"><input id="code" maxlength="6" minlength="6" placeholder="ABC123" autocomplete="off" required><button id="join">Join</button></div></form>
+      <div id="session" hidden><p class="eyebrow">RIDE CODE</p><strong id="roomCode"></strong><p>Share this code with your passenger.</p><button id="enableMic" hidden>Enable microphone</button><div class="row"><button id="mute">Mute mic</button><button id="leave">Leave</button></div></div>
+      <p id="error" role="alert"></p>
+    </section>
+    <footer>Set up and test while parked. This prototype requires a shared server connection.</footer>
+    <audio id="remote" autoplay playsinline></audio>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

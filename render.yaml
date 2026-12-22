@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: ride-voice-test
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
