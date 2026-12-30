@@ -61,3 +61,7 @@ const server = http.createServer(async (req, res) => {
   reply(res, 404, { error: 'Not found' });
 });
 server.listen(process.env.PORT || 3000, '0.0.0.0', () => console.log(`Ride voice prototype listening on port ${process.env.PORT || 3000}`));
+
+// Serve both the group ride app and the existing helmet voice experience.
+files['/voice.html'] = ['voice.html', 'text/html'];
+files['/voice.js'] = ['voice.js', 'text/javascript'];

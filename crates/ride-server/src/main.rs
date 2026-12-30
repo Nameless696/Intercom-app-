@@ -4,11 +4,13 @@ use std::env;
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{
         Path, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    http::{HeaderMap, Method, Request, Response, StatusCode, header, header::AUTHORIZATION},
+    middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -165,6 +167,35 @@ fn error(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Er
             error: message.into(),
         }),
     )
+}
+
+async fn cors(request: Request<Body>, next: Next) -> Response<Body> {
+    let mut response = if request.method() == Method::OPTIONS {
+        Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Body::empty())
+            .unwrap_or_else(|_| Response::new(Body::empty()))
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        header::HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static("Authorization, Content-Type"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        header::HeaderValue::from_static("600"),
+    );
+    response
 }
 
 fn map_domain_error(err: ride_domain::RideError) -> (StatusCode, Json<ErrorBody>) {
@@ -329,13 +360,13 @@ async fn create_ride(
 }
 
 async fn load_ride(pool: &PgPool, ride_id: Uuid) -> Result<Ride, (StatusCode, Json<ErrorBody>)> {
-    let row = sqlx::query_as::<_, (Uuid, String, i16, i32, i64, DateTime<Utc>, Uuid)>(
-        "SELECT id, name, max_participants, max_separation_meters, +         (SELECT count(*) FROM ride_participants p WHERE p.ride_id = rides.id AND p.left_at IS NULL), +         created_at, host_id FROM rides WHERE id = $1 AND status = 'active'",
+    let row = sqlx::query_as::<_, (Uuid, String, i16, i32, i64, DateTime<Utc>, Uuid, bool, bool)>(
+        "SELECT id, name, max_participants, max_separation_meters, (SELECT count(*) FROM ride_participants p WHERE p.ride_id = rides.id AND p.left_at IS NULL), created_at, host_id, music_enabled, music_allow_all FROM rides WHERE id = $1 AND status = 'active'",
     ).bind(ride_id).fetch_optional(pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "ride lookup failed"))?
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "ride not found"))?;
-    let participants = sqlx::query_as::<_, (Uuid, String, String, bool, bool, Option<f64>, Option<f64>, Option<f32>, Option<DateTime<Utc>>, DateTime<Utc>)>(
-        "SELECT p.user_id, u.display_name, p.role, (p.last_seen_at > now() - interval '60 seconds'), +         p.location_sharing, l.latitude, l.longitude, l.accuracy_meters, l.recorded_at, p.joined_at +         FROM ride_participants p JOIN users u ON u.id = p.user_id +         LEFT JOIN participant_locations l ON l.ride_id = p.ride_id AND l.user_id = p.user_id +         WHERE p.ride_id = $1 AND p.left_at IS NULL ORDER BY p.role DESC, p.joined_at",
+    let participants = sqlx::query_as::<_, (Uuid, String, String, bool, bool, Option<f64>, Option<f64>, Option<f32>, Option<DateTime<Utc>>, DateTime<Utc>, bool)>(
+        "SELECT p.user_id, u.display_name, p.role, (p.last_seen_at > now() - interval '60 seconds'), p.location_sharing, l.latitude, l.longitude, l.accuracy_meters, l.recorded_at, p.joined_at, COALESCE(mp.can_control, false) FROM ride_participants p JOIN users u ON u.id = p.user_id LEFT JOIN participant_locations l ON l.ride_id = p.ride_id AND l.user_id = p.user_id LEFT JOIN ride_music_permissions mp ON mp.ride_id = p.ride_id AND mp.user_id = p.user_id WHERE p.ride_id = $1 AND p.left_at IS NULL ORDER BY p.role DESC, p.joined_at",
     ).bind(ride_id).fetch_all(pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "participant lookup failed"))?;
     let people = participants
@@ -350,6 +381,7 @@ async fn load_ride(pool: &PgPool, ride_id: Uuid) -> Result<Ride, (StatusCode, Js
             },
             connected: p.3,
             location_sharing: p.4,
+            music_control_allowed: p.10,
             last_location: p.5.zip(p.6).zip(p.7).zip(p.8).map(
                 |(((latitude, longitude), accuracy_meters), recorded_at)| LocationFix {
                     latitude,
@@ -372,6 +404,8 @@ async fn load_ride(pool: &PgPool, ride_id: Uuid) -> Result<Ride, (StatusCode, Js
             max_participants: row.2.clamp(2, 50) as u8,
             max_separation_meters: row.3.clamp(100, 20_000) as u32,
         },
+        music_enabled: row.7,
+        music_allow_all: row.8,
         participants: people,
         revision: row.4 as u64,
         updated_at,
@@ -1091,6 +1125,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(get_playback).post(report_playback),
         )
         .route("/api/rides/{ride_id}/events", get(websocket))
+        .layer(middleware::from_fn(cors))
         .with_state(state);
     let address = env::var("RIDE_SERVER_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let listener = tokio::net::TcpListener::bind(&address).await?;

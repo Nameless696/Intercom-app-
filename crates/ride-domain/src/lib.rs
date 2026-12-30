@@ -89,6 +89,7 @@ pub struct Participant {
     pub role: ParticipantRole,
     pub connected: bool,
     pub location_sharing: bool,
+    pub music_control_allowed: bool,
     pub last_location: Option<LocationFix>,
     pub joined_at: DateTime<Utc>,
 }
@@ -99,6 +100,8 @@ pub struct Ride {
     pub name: String,
     pub host_id: ParticipantId,
     pub config: RideConfig,
+    pub music_enabled: bool,
+    pub music_allow_all: bool,
     pub participants: Vec<Participant>,
     pub revision: u64,
     pub updated_at: DateTime<Utc>,
@@ -134,12 +137,15 @@ impl Ride {
             name,
             host_id,
             config,
+            music_enabled: false,
+            music_allow_all: false,
             participants: vec![Participant {
                 id: host_id,
                 display_name: host_name,
                 role: ParticipantRole::Host,
                 connected: true,
                 location_sharing: false,
+                music_control_allowed: false,
                 last_location: None,
                 joined_at: now,
             }],
@@ -192,6 +198,7 @@ impl Ride {
             joined_at: now,
             last_location: None,
             location_sharing: false,
+            music_control_allowed: false,
             ..participant
         };
         self.participants.push(participant);
@@ -491,6 +498,7 @@ mod tests {
             role: ParticipantRole::Rider,
             connected: true,
             location_sharing: false,
+            music_control_allowed: false,
             last_location: None,
             joined_at: Utc::now(),
         }

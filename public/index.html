@@ -4,24 +4,83 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111416">
-  <title>Ride Voice</title>
+  <title>Ride Voice · Group Rides</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <main>
-    <header><span class="mark">RV</span><span>RIDE VOICE</span><small>PROTOTYPE</small></header>
-    <section class="intro"><p class="eyebrow">RIDER COMMUNICATION</p><h1>Ride together.</h1><p>Two phones. One voice channel.</p></section>
-    <section class="panel">
-      <div class="status"><i id="dot"></i><span id="status">Ready to connect</span></div>
-      <button id="create">Create a ride</button>
-      <div class="divider">OR JOIN</div>
-      <form id="joinForm"><label for="code">Ride code</label><div class="row"><input id="code" maxlength="6" minlength="6" placeholder="ABC123" autocomplete="off" required><button id="join">Join</button></div></form>
-      <div id="session" hidden><p class="eyebrow">RIDE CODE</p><strong id="roomCode"></strong><p>Share this code with your passenger.</p><button id="enableMic" hidden>Enable microphone</button><div class="row"><button id="mute">Mute mic</button><button id="leave">Leave</button></div></div>
-      <p id="error" role="alert"></p>
-    </section>
-    <footer>Set up and test while parked. This prototype requires a shared server connection.</footer>
-    <audio id="remote" autoplay playsinline></audio>
-  </main>
-  <script src="/app.js"></script>
+<main class="app">
+  <header><span class="mark">RV</span><span>RIDE VOICE</span><small>GROUP RIDES</small></header>
+  <section class="intro"><p class="eyebrow">RIDE TOGETHER</p><h1>Group rides,<br>in sync.</h1><p>Coordinate the group while the host keeps their focus on the road.</p></section>
+  <nav class="tabs"><button class="tab active" data-view="group">Group ride</button><a class="tab" href="/voice.html">Helmet voice</a></nav>
+  <div id="apiNotice" class="notice">Checking the Rust ride service…</div>
+  <section id="authPanel" class="panel">
+    <div class="auth-tabs"><button id="loginTab" class="subtab active">Sign in</button><button id="registerTab" class="subtab">Create account</button></div>
+    <form id="authForm">
+      <label for="email">Email</label><input id="email" type="email" autocomplete="email" required>
+      <label for="password">Password</label><input id="password" type="password" minlength="12" autocomplete="current-password" required>
+      <div id="nameField" hidden><label for="displayName">Name shown to riders</label><input id="displayName" maxlength="80" autocomplete="name"></div>
+      <button id="authSubmit" class="primary">Sign in</button>
+      <p id="authError" class="error" role="alert"></p>
+    </form>
+  </section>
+  <section id="homePanel" class="panel" hidden>
+    <div class="welcome"><div><p class="eyebrow">SIGNED IN</p><h2 id="welcomeName"></h2></div><button id="signOut" class="quiet">Sign out</button></div>
+    <div class="section-heading"><h2>Start a ride</h2><p>Choose the group size and rider separation limit.</p></div>
+    <form id="createForm" class="form-grid">
+      <label for="rideName">Ride name</label><input id="rideName" maxlength="80" value="Weekend ride" required>
+      <div class="two-col"><div><label for="capacity">Maximum riders</label><input id="capacity" type="number" min="2" max="50" value="15" required></div><div><label for="range">Separation limit</label><select id="range"><option value="500">500 metres</option><option value="1000" selected>1 kilometre</option><option value="2000">2 kilometres</option></select></div></div>
+      <button class="primary">Create group ride</button>
+    </form>
+    <div class="divider">JOIN AN ACTIVE RIDE</div>
+    <form id="joinForm"><label for="rideId">Ride ID</label><div class="inline"><input id="rideId" placeholder="Paste ride ID" required><button class="secondary">Join</button></div></form>
+    <p id="homeError" class="error" role="alert"></p>
+  </section>
+  <section id="ridePanel" hidden>
+    <div class="panel group-card">
+      <div class="ride-title"><div><p class="eyebrow">ACTIVE GROUP</p><h2 id="rideNameTitle"></h2><p id="hostLine" class="muted"></p></div><button id="leaveRide" class="quiet">Leave</button></div>
+      <div class="capacity"><strong id="capacityCount">—</strong><span id="slots">—</span></div>
+      <div class="capacity-bar"><span id="capacityBar"></span></div>
+      <p id="fullNotice" class="full-notice" hidden>Ride is full</p>
+      <p class="ride-id">Ride ID <code id="rideIdLabel"></code></p>
+    </div>
+    <div class="panel">
+      <div class="section-heading"><h2>Rider range</h2><p>Straight-line GPS estimates · not road distance</p></div>
+      <div id="rangeSummary" class="range-summary">Location sharing is off.</div>
+      <div id="riderList" class="rider-list"></div>
+      <label class="check"><input id="shareLocation" type="checkbox"> Share my location while this ride is active</label>
+      <p class="fine">Locations are cleared when sharing is turned off. A stale update is shown with its age.</p>
+    </div>
+    <div class="panel">
+      <div class="section-heading"><h2>Group music</h2><p>Commands go to the host. Playback depends on a provider adapter on their device.</p></div>
+      <div id="playbackCard" class="playback">No playback state reported by the host.</div>
+      <div id="hostMusicSettings" hidden>
+        <label class="check"><input id="musicEnabled" type="checkbox"> Allow group music control</label>
+        <label class="check"><input id="allowAll" type="checkbox"> Let every rider control playback</label>
+        <button id="saveMusic" class="secondary">Save music settings</button>
+      </div>
+      <div id="musicControls" class="music-controls">
+        <button data-command="Previous">Previous</button><button data-command="Play">Play</button><button data-command="Pause">Pause</button><button data-command="Next">Next</button>
+      </div>
+      <form id="queueForm" class="form-grid">
+        <h3>Add a track request</h3>
+        <label for="provider">Provider</label><select id="provider"><option value="host_provider">Host device provider</option></select>
+        <label for="trackId">Provider track ID</label><input id="trackId" required maxlength="300">
+        <label for="trackTitle">Track title</label><input id="trackTitle" required maxlength="300">
+        <label for="trackArtist">Artist</label><input id="trackArtist" required maxlength="300">
+        <button class="secondary">Add to queue</button>
+      </form>
+      <div class="section-heading queue-heading"><h3>Shared queue</h3><button id="refreshQueue" class="quiet">Refresh</button></div>
+      <div id="queueList" class="queue-list"></div>
+      <p id="musicError" class="error" role="alert"></p>
+    </div>
+    <div class="panel">
+      <div class="section-heading"><h2>Riders</h2><p>Host is listed first.</p></div>
+      <div id="memberList" class="member-list"></div>
+      <button id="endRide" class="danger" hidden>End ride</button>
+    </div>
+  </section>
+  <footer>Set up while stopped. Don’t use your phone while riding.</footer>
+</main>
+<script src="/app.js"></script>
 </body>
 </html>

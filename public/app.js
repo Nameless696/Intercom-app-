@@ -1,163 +1,55 @@
-const $ = id => document.getElementById(id);
-let events, peer, stream, room, self, muted = false, pending = [], generation = 0;
-function status(message, active = false) {
-  $('status').textContent = message;
-  $('dot').classList.toggle('active', active);
-}
-function error(message = '') { $('error').textContent = message; }
-function closePeer() {
-  if (peer) { peer.onconnectionstatechange = null; peer.close(); peer = null; }
-  pending = [];
-  $('remote').srcObject = null;
-}
-function leave() {
-  generation++;
-  if (events) { events.close(); events = null; }
-  closePeer();
-  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-  room = self = null; muted = false;
-  $('session').hidden = true;
-  $('create').hidden = false;
-  $('joinForm').hidden = false;
-  document.querySelector('.divider').hidden = false;
-  $('mute').textContent = 'Mute mic';
-  $('enableMic').hidden = true;
-  $('enableMic').disabled = false;
-  $('mute').disabled = false;
-  $('create').disabled = false; $('join').disabled = false;
-  status('Ready to connect');
-}
-function showRidePreview(code) {
-  $('roomCode').textContent = code;
-  $('session').hidden = false;
-  $('create').hidden = true;
-  $('joinForm').hidden = true;
-  document.querySelector('.divider').hidden = true;
-  $('enableMic').hidden = false;
-  $('enableMic').disabled = false;
-  $('mute').disabled = true;
-  status('Ride ready · enable microphone to connect');
-}
-function microphoneMessage(e) {
-  if (e.name === 'NotAllowedError' || e.name === 'PermissionDeniedError')
-    return 'Microphone access was denied or blocked. Allow microphone access in your browser settings, then try again. If using the in-app preview, open this page in Chrome or Safari.';
-  if (e.name === 'NotFoundError') return 'No microphone was found. Connect a microphone and try again.';
-  if (e.name === 'NotReadableError') return 'The microphone could not be opened. Close other apps using it and try again.';
-  return 'Microphone unavailable: ' + e.message;
-}
-async function signal(data) {
-  const response = await fetch('/signal', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ room, id: self, signal: data })
-  });
-  if (!response.ok) throw new Error('Could not send connection details');
-}
-function makePeer() {
-  const earlyCandidates = pending;
-  closePeer();
-  pending = earlyCandidates;
-  const pc = new RTCPeerConnection({ iceServers: [] });
-  peer = pc;
-  stream.getTracks().forEach(track => pc.addTrack(track, stream));
-  pc.onicecandidate = e => {
-    if (e.candidate) signal({ candidate: e.candidate.toJSON() }).catch(e => error(e.message));
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const apiBase = new URLSearchParams(location.search).get('api') || localStorage.getItem('rideApi') || 'http://localhost:8080';
+  let token = localStorage.getItem('rideToken');
+  let user = JSON.parse(localStorage.getItem('rideUser') || 'null');
+  let ride = null;
+  let registering = false;
+  let locationWatch = null;
+  let timer;
+  const api = async (path, options = {}) => {
+    const response = await fetch(`${apiBase}${path}`, { ...options, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.headers || {}) } });
+    if (!response.ok) { let body = {}; try { body = await response.json(); } catch {} throw new Error(body.error || `Request failed (${response.status})`); }
+    return response.status === 204 ? null : response.json();
   };
-  pc.ontrack = e => {
-    $('remote').srcObject = e.streams[0];
-    $('remote').play().catch(() => error('Tap the page to enable incoming audio.'));
-  };
-  pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'connected') { status('Voice connected', true); error(); }
-    if (pc.connectionState === 'connecting') status('Connecting voice…');
-    if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-      status('Voice connection interrupted');
-      error('Leave and rejoin if the connection does not recover.');
-    }
-  };
-  return pc;
-}
-async function handle(message) {
-  if (message.type === 'ready') {
-    self = message.id;
-    status('Waiting for passenger');
-    if (message.initiator) {
-      const pc = makePeer();
-      await pc.setLocalDescription(await pc.createOffer());
-      await signal({ description: pc.localDescription });
-    }
-  } else if (message.type === 'joined') {
-    status('Connecting voice…');
-  } else if (message.type === 'left') {
-    closePeer(); status('Other person left');
-  } else if (message.type === 'signal') {
-    const data = message.signal;
-    if (data.description) {
-      const pc = peer || makePeer();
-      await pc.setRemoteDescription(data.description);
-      for (const candidate of pending) await pc.addIceCandidate(candidate);
-      pending = [];
-      if (data.description.type === 'offer') {
-        await pc.setLocalDescription(await pc.createAnswer());
-        await signal({ description: pc.localDescription });
-      }
-    } else if (data.candidate) {
-      if (peer?.remoteDescription) await peer.addIceCandidate(data.candidate);
-      else pending.push(data.candidate);
-    }
+  const request = (method, body) => ({ method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  function notice(text, bad = false) { $('apiNotice').textContent = text; $('apiNotice').classList.toggle('bad', bad); }
+  function show() { $('authPanel').hidden = !!user; $('homePanel').hidden = !user || !!ride; $('ridePanel').hidden = !ride; if (user) $('welcomeName').textContent = user.display_name; }
+  function error(id, e) { $(id).textContent = e.message || String(e); }
+  function setMode(value) { registering = value; $('loginTab').classList.toggle('active', !value); $('registerTab').classList.toggle('active', value); $('nameField').hidden = !value; $('displayName').required = value; $('authSubmit').textContent = value ? 'Create account' : 'Sign in'; $('password').autocomplete = value ? 'new-password' : 'current-password'; }
+  $('loginTab').onclick = () => setMode(false); $('registerTab').onclick = () => setMode(true);
+  $('authForm').onsubmit = async (e) => { e.preventDefault(); $('authError').textContent = ''; try { const path = registering ? '/api/auth/register' : '/api/auth/login'; const data = await api(path, request('POST', { email: $('email').value.trim(), password: $('password').value, ...(registering ? {display_name: $('displayName').value.trim()} : {}) })); token = data.access_token; user = { id: data.user_id, display_name: data.display_name }; localStorage.setItem('rideToken', token); localStorage.setItem('rideUser', JSON.stringify(user)); show(); notice('Connected to the Rust ride service.'); } catch (e) { error('authError', e); } };
+  $('signOut').onclick = () => { token = user = ride = null; clearInterval(timer); localStorage.removeItem('rideToken'); localStorage.removeItem('rideUser'); show(); };
+  async function loadRide(id) { ride = await api(`/api/rides/${id}`); show(); render(); await refreshMusic(); clearInterval(timer); timer = setInterval(async () => { if (!ride) return; try { ride = await api(`/api/rides/${ride.id}`); render(); await refreshMusic(); } catch (e) { notice(`Ride refresh failed: ${e.message}`, true); } }, 5000); }
+  $('createForm').onsubmit = async (e) => { e.preventDefault(); $('homeError').textContent = ''; try { const data = await api('/api/rides', request('POST', { name: $('rideName').value.trim(), max_participants: Number($('capacity').value), max_separation_meters: Number($('range').value) })); ride = data; show(); render(); startPolling(); } catch (x) { error('homeError', x); } };
+  $('joinForm').onsubmit = async (e) => { e.preventDefault(); const id = $('rideId').value.trim(); $('homeError').textContent = ''; try { ride = await api(`/api/rides/${id}/participants`, request('POST')); show(); render(); startPolling(); } catch (x) { error('homeError', x); } };
+  function startPolling() { clearInterval(timer); timer = setInterval(async () => { if (!ride) return; try { ride = await api(`/api/rides/${ride.id}`); render(); await refreshMusic(); } catch (e) { notice(`Ride refresh failed: ${e.message}`, true); } }, 5000); refreshMusic(); }
+  $('leaveRide').onclick = async () => { try { await api(`/api/rides/${ride.id}/leave`, request('POST')); ride = null; clearInterval(timer); show(); } catch (e) { notice(e.message, true); } };
+  $('endRide').onclick = async () => { if (!confirm('End this ride for everyone?')) return; try { await api(`/api/rides/${ride.id}/end`, request('POST')); ride = null; clearInterval(timer); show(); } catch (e) { notice(e.message, true); } };
+  function distance(a,b) { const rad = n => n * Math.PI / 180, dLat=rad(b.latitude-a.latitude), dLon=rad(b.longitude-a.longitude), x=Math.sin(dLat/2)**2+Math.cos(rad(a.latitude))*Math.cos(rad(b.latitude))*Math.sin(dLon/2)**2; return 6371000*2*Math.atan2(Math.sqrt(x),Math.sqrt(1-x)); }
+  const distText = m => m < 1000 ? `${Math.round(m)} m` : `${(m/1000).toFixed(1)} km`;
+  function render() {
+    if (!ride) return;
+    const people = ride.participants || [], host = people.find(p => p.role === 'Host'), max = ride.config.max_participants, count = people.length;
+    $('rideNameTitle').textContent = ride.name; $('hostLine').textContent = `Host: ${host?.display_name || 'Unknown'}`; $('rideIdLabel').textContent = ride.id;
+    $('capacityCount').textContent = `${count} / ${max} riders joined`; $('slots').textContent = count >= max ? 'Group full' : `${max-count} slots available`; $('fullNotice').hidden = count < max; $('capacityBar').style.width = `${Math.min(100,count/max*100)}%`;
+    const mineHost = ride.host_id === user.id; $('endRide').hidden = !mineHost; $('hostMusicSettings').hidden = !mineHost;
+    if (mineHost) { $('musicEnabled').onchange = () => {}; }
+    $('memberList').innerHTML = people.map(p => { const d = host?.last_location && p.last_location ? distText(distance(host.last_location,p.last_location)) : 'Location unavailable'; return `<div class="member"><div><strong>${esc(p.display_name)}${p.role==='Host'?' · Host':''}</strong><small>${p.connected?'Online':'Offline'} · ${p.location_sharing?esc(d):'Location off'}</small></div>${mineHost && p.role!=='Host'?`<div class="member-actions"><button class="quiet" data-permission="${p.id}" data-allowed="${!p.music_control_allowed}">${p.music_control_allowed?'Revoke music':'Allow music'}</button><button class="quiet" data-remove="${p.id}">Remove</button></div>`:''}</div>`; }).join('') || '<p>No riders yet.</p>';
+    document.querySelectorAll('[data-permission]').forEach(b => b.onclick = async () => { try { await api(`/api/rides/${ride.id}/music/permissions/${b.dataset.permission}`,request('POST',{allowed:b.dataset.allowed==='true'})); ride=await api(`/api/rides/${ride.id}`); render(); } catch(e) { notice(e.message,true); } });
+    document.querySelectorAll('[data-remove]').forEach(b => b.onclick = async () => { try { await api(`/api/rides/${ride.id}/participants/${b.dataset.remove}`, {method:'DELETE'}); ride=await api(`/api/rides/${ride.id}`); render(); } catch(e) { notice(e.message,true); } });
+    const loc = people.filter(p=>p.location_sharing&&p.last_location); $('rangeSummary').textContent = loc.length ? `${loc.length} rider location${loc.length===1?'':'s'} shared. Distances are straight-line GPS estimates; readings may be stale or inaccurate.` : 'No rider locations are currently shared.';
+    $('riderList').innerHTML = people.map(p => { const fix=p.last_location; const age=fix?Math.max(0,Math.round((Date.now()-Date.parse(fix.recorded_at))/1000)):null; const d=fix&&host?.last_location?distText(distance(host.last_location,fix)):''; return `<div class="member"><div><strong>${esc(p.display_name)}</strong><small>${fix&&p.location_sharing?`${esc(d)} from host · ${age<90?'updated '+age+'s ago':'stale location · '+Math.floor(age/60)+'m ago'} · ±${Math.round(fix.accuracy_meters)}m`:'Location unavailable'}</small></div></div>`; }).join('');
+    $('shareLocation').checked = !!people.find(p=>p.id===user.id)?.location_sharing;
+    $('musicEnabled').checked = !!ride.music_enabled; $('allowAll').checked = !!ride.music_allow_all;
   }
-}
-async function connect(code) {
-  error();
-  if (!/^[A-Z0-9]{6}$/.test(code)) return error('Enter a six-character ride code.');
-  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-    return error('Microphone access needs HTTPS or localhost.');
-  }
-  $('create').disabled = true; $('join').disabled = true;
-  const current = ++generation;
-  try {
-    status('Allow microphone access in your browser…');
-    $('enableMic').disabled = true;
-    const audio = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: false });
-    if (current !== generation) { audio.getTracks().forEach(t => t.stop()); return; }
-    stream = audio; room = code;
-    $('enableMic').hidden = true;
-    $('mute').disabled = false;
-    $('roomCode').textContent = room;
-    $('session').hidden = false; $('create').hidden = true; $('joinForm').hidden = true;
-    document.querySelector('.divider').hidden = true;
-    events = new EventSource('/events?room=' + room);
-    let queue = Promise.resolve();
-    events.onmessage = e => {
-      queue = queue.then(() => current === generation && handle(JSON.parse(e.data))).catch(e => error(e.message));
-    };
-    events.onerror = () => {
-      if (current !== generation) return;
-      leave(); showRidePreview(code);
-      error('Could not maintain the room connection. Check the code and try again.');
-    };
-  } catch (e) {
-    if (current !== generation) return;
-    leave();
-    showRidePreview(code);
-    error(microphoneMessage(e));
-  }
-}
-$('create').onclick = () => {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const code = Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-  showRidePreview(code);
-  error();
-};
-$('enableMic').onclick = () => connect($('roomCode').textContent);
-$('joinForm').onsubmit = e => { e.preventDefault(); connect($('code').value.trim().toUpperCase()); };
-$('leave').onclick = leave;
-$('mute').onclick = () => {
-  if (!stream) return;
-  muted = !muted;
-  stream.getAudioTracks().forEach(t => t.enabled = !muted);
-  $('mute').textContent = muted ? 'Unmute mic' : 'Mute mic';
-};
-document.addEventListener('click', () => {
-  if ($('remote').srcObject) $('remote').play().catch(() => {});
-});
-window.addEventListener('pagehide', leave);
+  $('shareLocation').onchange = async () => { const enabled=$('shareLocation').checked; try { await api(`/api/rides/${ride.id}/location`,request('POST',{enabled,fix:null})); if(!enabled && locationWatch !== null) { navigator.geolocation?.clearWatch(locationWatch); locationWatch=null; } if(enabled && navigator.geolocation) locationWatch = navigator.geolocation.watchPosition(async pos=>{ if(!ride||!$('shareLocation').checked)return; try { await api(`/api/rides/${ride.id}/location`,request('POST',{enabled:true,fix:{latitude:pos.coords.latitude,longitude:pos.coords.longitude,accuracy_meters:pos.coords.accuracy,recorded_at:new Date(pos.timestamp).toISOString()}})); } catch(e){notice(`Location update: ${e.message}`,true);} },e=>notice(`Location unavailable: ${e.message}`,true),{enableHighAccuracy:false,maximumAge:10000,timeout:20000}); } catch(e){notice(e.message,true);} };
+  $('saveMusic').onclick = async () => { try { await api(`/api/rides/${ride.id}/music/settings`,request('POST',{enabled:$('musicEnabled').checked,allow_all:$('allowAll').checked})); notice('Music permissions saved.'); } catch(e){notice(e.message,true);} };
+  $('musicControls').querySelectorAll('[data-command]').forEach(b=>b.onclick=async()=>{ try { await api(`/api/rides/${ride.id}/music/command`,request('POST',{command_id:crypto.randomUUID(),command:b.dataset.command})); notice('Command sent. The host device needs a supported playback adapter connected.'); } catch(e){error('musicError',e);} });
+  $('queueForm').onsubmit = async e => { e.preventDefault(); try { await api(`/api/rides/${ride.id}/music/queue`,request('POST',{provider:$('provider').value,track:{provider_id:$('trackId').value.trim(),title:$('trackTitle').value.trim(),artist:$('trackArtist').value.trim(),album:null,artwork_url:null}})); e.target.reset(); await refreshMusic(); } catch(x){error('musicError',x);} };
+  async function refreshMusic(){ if(!ride)return; try { const q=await api(`/api/rides/${ride.id}/music/queue`); $('queueList').innerHTML=q.entries.length?q.entries.map(x=>`<div class="member"><div><strong>${esc(x.track.title)}</strong><small>${esc(x.track.artist)} · added by ${esc(x.requester_name)} · ${x.votes} votes</small></div><button class="quiet" data-vote="${x.id}">Vote</button></div>`).join(''):'<p class="muted">Queue is empty.</p>'; document.querySelectorAll('[data-vote]').forEach(b=>b.onclick=async()=>{try{await api(`/api/rides/${ride.id}/music/vote`,request('POST',{entry_id:b.dataset.vote}));await refreshMusic();}catch(e){error('musicError',e);}}); try { const p=await api(`/api/rides/${ride.id}/music/playback`); $('playbackCard').innerHTML=`<strong>${esc(p.current_track?.title||'No track title')}</strong><small>${esc(p.current_track?.artist||p.provider)} · ${esc(p.state)} · updated ${new Date(p.updated_at).toLocaleTimeString()}</small>`; } catch { $('playbackCard').textContent='No playback state reported by the host.'; } } catch(e){$('queueList').textContent=e.message;} }
+  $('refreshQueue').onclick=refreshMusic;
+  async function init(){show(); try { const h=await fetch(`${apiBase}/health`); if(!h.ok)throw new Error(); notice('Rust ride service is reachable.'); } catch { notice(`Rust service not reachable at ${apiBase}. Start the backend and PostgreSQL, or open with ?api=https://your-service`,true); } if(token&&user){ try{ const id=new URLSearchParams(location.search).get('ride'); if(id)await loadRide(id); else show(); }catch(e){token=null;localStorage.removeItem('rideToken');notice(`Sign in again: ${e.message}`,true);show();} } }
+  init();
+})();
