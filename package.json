@@ -2,7 +2,7 @@
   "name": "ride-voice-prototype",
   "version": "0.1.0",
   "private": true,
-  "description": "Two-person motorcycle voice chat browser prototype",
+  "description": "Open-source motorcycle group rides with a preserved browser voice prototype",
   "scripts": {
     "start": "node server.js",
     "test": "node --test"

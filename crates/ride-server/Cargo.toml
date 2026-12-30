@@ -16,7 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 sqlx.workspace = true
-argon2 = "0.5"
 jsonwebtoken = "9"
 rand_core = { version = "0.6", features = ["getrandom"] }
 

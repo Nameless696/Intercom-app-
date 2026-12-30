@@ -1,0 +1,29 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const html = fs.readFileSync('public/index.html', 'utf8');
+const app = fs.readFileSync('public/app.js', 'utf8');
+const css = fs.readFileSync('public/style.css', 'utf8');
+const server = fs.readFileSync('server.js', 'utf8');
+
+test('group ride UI has account-free onboarding and working ride form hooks', () => {
+  assert.match(html, /id="guestForm"/);
+  assert.match(html, /id="createForm"/);
+  assert.match(html, /id="joinForm"/);
+  assert.match(app, /\/api\/guest\/session/);
+  assert.match(app, /\/api\/rides\/join/);
+  assert.doesNotMatch(html, /type="password"|type="email"|Sign in|Create account/);
+});
+
+test('public discovery and native capabilities are described without fake state', () => {
+  assert.match(app, /\/api\/rides\/public/);
+  assert.match(html, /Map provider not configured/);
+  assert.match(html, /List in Explore/);
+  assert.match(css, /prefers-reduced-motion/);
+});
+
+test('existing helmet voice page remains served separately', () => {
+  assert.match(server, /'\/voice\.html': \['voice\.html'/);
+  assert.match(server, /'\/voice\.js': \['voice\.js'/);
+});

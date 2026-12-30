@@ -15,6 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
+use rand_core::{OsRng, RngCore};
 use ride_domain::{
     LocationFix, Participant, ParticipantId, ParticipantRole, PlaybackCommand, PlaybackSnapshot,
     PlaybackState, Ride, RideConfig, Track,
@@ -48,6 +49,13 @@ enum RideEvent {
         ride_id: Uuid,
         user_id: Uuid,
     },
+    HostTransferred {
+        event_id: Uuid,
+        occurred_at: DateTime<Utc>,
+        ride_id: Uuid,
+        from_user_id: Uuid,
+        to_user_id: Uuid,
+    },
     LocationUpdated {
         event_id: Uuid,
         occurred_at: DateTime<Utc>,
@@ -70,32 +78,57 @@ enum RideEvent {
 }
 
 #[derive(Debug, Deserialize)]
-struct RegisterRequest {
-    email: String,
-    password: String,
+struct GuestRequest {
     display_name: String,
 }
 
 #[derive(Debug, Deserialize)]
-struct LoginRequest {
-    email: String,
-    password: String,
+struct ProfileRequest {
+    display_name: String,
 }
 
 #[derive(Debug, Serialize)]
 struct AuthResponse {
-    access_token: String,
-    token_type: &'static str,
+    session_token: String,
     expires_in: u64,
-    user_id: Uuid,
+    guest_id: Uuid,
     display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JoinByCodeRequest {
+    invite_code: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TransferHostRequest {
+    participant_id: Uuid,
 }
 
 #[derive(Debug, Deserialize)]
 struct CreateRide {
     name: String,
+    #[serde(default)]
+    description: String,
     max_participants: u8,
     max_separation_meters: u32,
+    #[serde(default)]
+    is_public: bool,
+    #[serde(default)]
+    music_enabled: bool,
+    #[serde(default)]
+    music_allow_all: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PublicRide {
+    id: Uuid,
+    name: String,
+    description: String,
+    host_name: String,
+    participants: i64,
+    capacity: i16,
+    available_slots: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,6 +203,18 @@ fn error(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Er
 }
 
 async fn cors(request: Request<Body>, next: Next) -> Response<Body> {
+    let origin = request.headers().get(header::ORIGIN).cloned();
+    let configured = env::var("RIDE_ALLOWED_ORIGINS").unwrap_or_else(|_| "*".to_owned());
+    let origin_allowed = configured.trim() == "*"
+        || origin
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                configured
+                    .split(',')
+                    .map(str::trim)
+                    .any(|allowed| allowed == value)
+            });
     let mut response = if request.method() == Method::OPTIONS {
         Response::builder()
             .status(StatusCode::NO_CONTENT)
@@ -179,10 +224,17 @@ async fn cors(request: Request<Body>, next: Next) -> Response<Body> {
         next.run(request).await
     };
     let headers = response.headers_mut();
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        header::HeaderValue::from_static("*"),
-    );
+    if origin_allowed {
+        if configured.trim() == "*" {
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                header::HeaderValue::from_static("*"),
+            );
+        } else if let Some(origin) = origin {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
+        }
+    }
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         header::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
@@ -207,7 +259,7 @@ fn map_domain_error(err: ride_domain::RideError) -> (StatusCode, Json<ErrorBody>
     error(status, err.to_string())
 }
 
-fn claims_from_headers(
+async fn claims_from_headers(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<Claims, (StatusCode, Json<ErrorBody>)> {
@@ -216,106 +268,145 @@ fn claims_from_headers(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "bearer token required"))?;
-    state
+    let claims = state
         .auth
         .verify(value)
-        .map_err(|_| error(StatusCode::UNAUTHORIZED, "invalid or expired token"))
-}
-
-fn valid_email(email: &str) -> bool {
-    let email = email.trim();
-    email.len() <= 254 && email.contains('@') && !email.chars().any(char::is_whitespace)
-}
-
-async fn register(
-    State(state): State<AppState>,
-    Json(request): Json<RegisterRequest>,
-) -> Result<(StatusCode, Json<AuthResponse>), (StatusCode, Json<ErrorBody>)> {
-    if !valid_email(&request.email)
-        || request.password.len() < 12
-        || request.password.len() > 256
-        || request.display_name.trim().is_empty()
-        || request.display_name.chars().count() > 80
-    {
+        .map_err(|_| error(StatusCode::UNAUTHORIZED, "invalid or expired session"))?;
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM guest_sessions WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now())",
+    )
+    .bind(claims.sid)
+    .bind(claims.sub)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session lookup failed"))?;
+    if !active {
         return Err(error(
-            StatusCode::BAD_REQUEST,
-            "valid email, 12–256 character password, and display name required",
+            StatusCode::UNAUTHORIZED,
+            "guest session expired or revoked",
         ));
     }
-    let password = request.password;
-    let password_hash = tokio::task::spawn_blocking(move || auth::hash_password(password))
+    Ok(claims)
+}
+
+fn valid_display_name(display_name: &str) -> bool {
+    let name = display_name.trim();
+    !name.is_empty() && name.chars().count() <= 40 && !name.chars().any(char::is_control)
+}
+
+fn valid_ride_name(ride_name: &str) -> bool {
+    let name = ride_name.trim();
+    !name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control)
+}
+
+fn new_invite_code() -> Result<String, rand_core::Error> {
+    let mut bytes = [0_u8; 8];
+    let mut rng = OsRng;
+    rng.try_fill_bytes(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02X}")).collect())
+}
+
+fn normalize_invite_code(value: &str) -> Option<String> {
+    let normalized: String = value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_uppercase())
+        .collect();
+    (normalized.len() == 16 && normalized.chars().all(|c| c.is_ascii_hexdigit()))
+        .then_some(normalized)
+}
+
+const GUEST_SESSION_SECONDS: u64 = 60 * 60 * 24 * 30;
+
+async fn create_guest_session(
+    State(state): State<AppState>,
+    Json(request): Json<GuestRequest>,
+) -> Result<(StatusCode, Json<AuthResponse>), (StatusCode, Json<ErrorBody>)> {
+    if !valid_display_name(&request.display_name) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "display name must be 1–40 characters",
+        ));
+    }
+    let user_id = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    let display_name = request.display_name.trim();
+    let mut tx = state
+        .pool
+        .begin()
         .await
-        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed"))?
-        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed"))?;
-    let row = sqlx::query_as::<_, (Uuid, String)>(
-        "INSERT INTO users (email, password_hash, display_name) VALUES ($1, $2, $3) RETURNING id, display_name",
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ($1, NULL, NULL, $2)",
     )
-        .bind(request.email.trim().to_lowercase())
-        .bind(password_hash)
-        .bind(request.display_name.trim())
-        .fetch_one(&state.pool).await
-        .map_err(|err| if err.as_database_error().is_some_and(|db| db.is_unique_violation()) {
-            error(StatusCode::CONFLICT, "email is already registered")
-        } else { error(StatusCode::INTERNAL_SERVER_ERROR, "could not create account") })?;
+    .bind(user_id)
+    .bind(display_name)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not create guest"))?;
+    sqlx::query("INSERT INTO guest_sessions (id, user_id, expires_at) VALUES ($1, $2, now() + interval '30 days')")
+        .bind(session_id).bind(user_id).execute(&mut *tx).await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not create guest session"))?;
+    tx.commit().await.map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not save guest session",
+        )
+    })?;
     let now = auth::unix_time_seconds()
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "system clock error"))?;
     let token = state
         .auth
-        .issue(row.0, now)
-        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not issue token"))?;
+        .issue(user_id, session_id, now, GUEST_SESSION_SECONDS)
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not issue guest session",
+            )
+        })?;
     Ok((
         StatusCode::CREATED,
         Json(AuthResponse {
-            access_token: token,
-            token_type: "Bearer",
-            expires_in: 86_400,
-            user_id: row.0,
-            display_name: row.1,
+            session_token: token,
+            expires_in: GUEST_SESSION_SECONDS,
+            guest_id: user_id,
+            display_name: display_name.to_owned(),
         }),
     ))
 }
 
-async fn login(
+async fn update_guest_profile(
     State(state): State<AppState>,
-    Json(request): Json<LoginRequest>,
-) -> Result<Json<AuthResponse>, (StatusCode, Json<ErrorBody>)> {
-    if !valid_email(&request.email) || request.password.is_empty() || request.password.len() > 256 {
-        return Err(error(StatusCode::UNAUTHORIZED, "invalid email or password"));
+    headers: HeaderMap,
+    Json(request): Json<ProfileRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    if !valid_display_name(&request.display_name) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "display name must be 1–40 characters",
+        ));
     }
-    let row = sqlx::query_as::<_, (Uuid, String, String)>(
-        "SELECT id, password_hash, display_name FROM users WHERE email = $1",
-    )
-    .bind(request.email.trim().to_lowercase())
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "login unavailable"))?
-    .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid email or password"))?;
-    let password = request.password;
-    let hash = row.1;
-    let verified = tokio::task::spawn_blocking(move || auth::verify_password(password, hash))
+    let claims = claims_from_headers(&headers, &state).await?;
+    sqlx::query("UPDATE users SET display_name = $2 WHERE id = $1")
+        .bind(claims.sub)
+        .bind(request.display_name.trim())
+        .execute(&state.pool)
         .await
-        .map_err(|_| {
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "password verification failed",
-            )
-        })?;
-    if !verified {
-        return Err(error(StatusCode::UNAUTHORIZED, "invalid email or password"));
-    }
-    let now = auth::unix_time_seconds()
-        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "system clock error"))?;
-    let token = state
-        .auth
-        .issue(row.0, now)
-        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not issue token"))?;
-    Ok(Json(AuthResponse {
-        access_token: token,
-        token_type: "Bearer",
-        expires_in: 86_400,
-        user_id: row.0,
-        display_name: row.2,
-    }))
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "profile update failed"))?;
+    Ok(Json(
+        serde_json::json!({ "guest_id": claims.sub, "display_name": request.display_name.trim() }),
+    ))
+}
+
+async fn revoke_guest_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    let claims = claims_from_headers(&headers, &state).await?;
+    sqlx::query("UPDATE guest_sessions SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL")
+        .bind(claims.sid).bind(claims.sub).execute(&state.pool).await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "session revoke failed"))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_ride(
@@ -323,13 +414,15 @@ async fn create_ride(
     headers: HeaderMap,
     Json(request): Json<CreateRide>,
 ) -> Result<(StatusCode, Json<Ride>), (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let config = RideConfig {
         max_participants: request.max_participants,
         max_separation_meters: request.max_separation_meters,
     };
     if !(2..=50).contains(&config.max_participants)
         || !(100..=20_000).contains(&config.max_separation_meters)
+        || !valid_ride_name(&request.name)
+        || request.description.chars().count() > 280
     {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -342,9 +435,16 @@ async fn create_ride(
         .await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     let ride_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO rides (id, host_id, name, status, max_participants, max_separation_meters) VALUES ($1, $2, $3, 'active', $4, $5)")
-        .bind(ride_id).bind(claims.sub).bind(request.name.trim())
-        .bind(i16::from(config.max_participants)).bind(config.max_separation_meters as i32)
+    let invite_code = new_invite_code().map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "secure invite generation failed",
+        )
+    })?;
+    sqlx::query("INSERT INTO rides (id, host_id, name, description, is_public, status, max_participants, max_separation_meters, invite_code, music_enabled, music_allow_all) VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10)")
+        .bind(ride_id).bind(claims.sub).bind(request.name.trim()).bind(request.description.trim()).bind(request.is_public)
+        .bind(i16::from(config.max_participants)).bind(config.max_separation_meters as i32).bind(&invite_code)
+        .bind(request.music_enabled).bind(request.music_enabled && request.music_allow_all)
         .execute(&mut *tx).await.map_err(|_| error(StatusCode::BAD_REQUEST, "could not create ride"))?;
     sqlx::query("INSERT INTO ride_participants (ride_id, user_id, role) VALUES ($1, $2, 'host')")
         .bind(ride_id)
@@ -360,8 +460,8 @@ async fn create_ride(
 }
 
 async fn load_ride(pool: &PgPool, ride_id: Uuid) -> Result<Ride, (StatusCode, Json<ErrorBody>)> {
-    let row = sqlx::query_as::<_, (Uuid, String, i16, i32, i64, DateTime<Utc>, Uuid, bool, bool)>(
-        "SELECT id, name, max_participants, max_separation_meters, (SELECT count(*) FROM ride_participants p WHERE p.ride_id = rides.id AND p.left_at IS NULL), created_at, host_id, music_enabled, music_allow_all FROM rides WHERE id = $1 AND status = 'active'",
+    let row = sqlx::query_as::<_, (Uuid, String, i16, i32, i64, DateTime<Utc>, Uuid, bool, bool, String, String, bool, DateTime<Utc>)>(
+        "SELECT id, name, max_participants, max_separation_meters, (SELECT count(*) FROM ride_participants p WHERE p.ride_id = rides.id AND p.left_at IS NULL), created_at, host_id, music_enabled, music_allow_all, invite_code, description, is_public, invite_expires_at FROM rides WHERE id = $1 AND status = 'active'",
     ).bind(ride_id).fetch_optional(pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "ride lookup failed"))?
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "ride not found"))?;
@@ -398,7 +498,11 @@ async fn load_ride(pool: &PgPool, ride_id: Uuid) -> Result<Ride, (StatusCode, Js
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "ride timestamp lookup failed"))?;
     let ride = Ride {
         id: row.0,
+        invite_code: row.9,
+        invite_expires_at: row.12,
         name: row.1,
+        description: row.10,
+        is_public: row.11,
         host_id: ParticipantId(row.6),
         config: RideConfig {
             max_participants: row.2.clamp(2, 50) as u8,
@@ -418,7 +522,7 @@ async fn get_ride(
     headers: HeaderMap,
     Path(ride_id): Path<Uuid>,
 ) -> Result<Json<Ride>, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_participants WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL)")
         .bind(ride_id).bind(claims.sub).fetch_one(&state.pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
@@ -431,12 +535,115 @@ async fn get_ride(
     Ok(Json(load_ride(&state.pool, ride_id).await?))
 }
 
+async fn list_public_rides(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<PublicRide>>, (StatusCode, Json<ErrorBody>)> {
+    let rows = sqlx::query_as::<_, (Uuid, String, String, String, i64, i16)>(
+        "SELECT r.id, r.name, r.description, u.display_name, (SELECT count(*) FROM ride_participants p WHERE p.ride_id = r.id AND p.left_at IS NULL), r.max_participants FROM rides r JOIN users u ON u.id = r.host_id WHERE r.status = 'active' AND r.is_public = true ORDER BY r.created_at DESC LIMIT 100",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "public rides unavailable"))?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| PublicRide {
+                id: row.0,
+                name: row.1,
+                description: row.2,
+                host_name: row.3,
+                participants: row.4,
+                capacity: row.5,
+                available_slots: i64::from(row.5).saturating_sub(row.4),
+            })
+            .collect(),
+    ))
+}
+
 async fn join_ride(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(ride_id): Path<Uuid>,
 ) -> Result<Json<Ride>, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
+    join_ride_for_user(&state, ride_id, claims.sub)
+        .await
+        .map(Json)
+}
+
+async fn join_by_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<JoinByCodeRequest>,
+) -> Result<Json<Ride>, (StatusCode, Json<ErrorBody>)> {
+    let claims = claims_from_headers(&headers, &state).await?;
+    let Some(normalized) = normalize_invite_code(&request.invite_code) else {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "enter the 16-character hexadecimal ride code",
+        ));
+    };
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+        .bind(claims.sub.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join throttling unavailable",
+            )
+        })?;
+    sqlx::query("DELETE FROM ride_join_attempts WHERE user_id = $1 AND attempted_at < now() - interval '1 hour'")
+        .bind(claims.sub).execute(&mut *tx).await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "join throttling unavailable"))?;
+    let recent: i64 = sqlx::query_scalar("SELECT count(*) FROM ride_join_attempts WHERE user_id = $1 AND attempted_at > now() - interval '1 minute'")
+        .bind(claims.sub).fetch_one(&mut *tx).await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "join throttling unavailable"))?;
+    if recent >= 10 {
+        return Err(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many code attempts; wait a minute and try again",
+        ));
+    }
+    sqlx::query("INSERT INTO ride_join_attempts (user_id) VALUES ($1)")
+        .bind(claims.sub)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join throttling unavailable",
+            )
+        })?;
+    let ride_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM rides WHERE invite_code = $1 AND status = 'active' AND invite_expires_at > now()")
+            .bind(normalized)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "ride lookup failed"))?;
+    tx.commit()
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not check invite"))?;
+    let ride_id = ride_id.ok_or_else(|| {
+        error(
+            StatusCode::NOT_FOUND,
+            "ride code not found or ride has ended",
+        )
+    })?;
+    join_ride_for_user(&state, ride_id, claims.sub)
+        .await
+        .map(Json)
+}
+
+async fn join_ride_for_user(
+    state: &AppState,
+    ride_id: Uuid,
+    user_id: Uuid,
+) -> Result<Ride, (StatusCode, Json<ErrorBody>)> {
     let mut tx = state
         .pool
         .begin()
@@ -454,7 +661,7 @@ async fn join_ride(
         return Err(error(StatusCode::CONFLICT, "ride has ended"));
     }
     let existing: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_participants WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL)")
-        .bind(ride_id).bind(claims.sub).fetch_one(&mut *tx).await
+        .bind(ride_id).bind(user_id).fetch_one(&mut *tx).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "membership lookup failed"))?;
     if !existing {
         let count: i64 = sqlx::query_scalar(
@@ -468,7 +675,7 @@ async fn join_ride(
             return Err(error(StatusCode::CONFLICT, "ride is full"));
         }
         sqlx::query("INSERT INTO ride_participants (ride_id, user_id, role) VALUES ($1, $2, 'rider') ON CONFLICT (ride_id, user_id) DO UPDATE SET left_at = NULL, joined_at = now(), last_seen_at = now()")
-            .bind(ride_id).bind(claims.sub).execute(&mut *tx).await
+            .bind(ride_id).bind(user_id).execute(&mut *tx).await
             .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "join failed"))?;
     }
     tx.commit().await.map_err(|_| {
@@ -482,10 +689,10 @@ async fn join_ride(
             event_id: Uuid::new_v4(),
             occurred_at: Utc::now(),
             ride_id,
-            user_id: claims.sub,
+            user_id,
         });
     }
-    Ok(Json(load_ride(&state.pool, ride_id).await?))
+    load_ride(&state.pool, ride_id).await
 }
 
 async fn leave_ride(
@@ -493,7 +700,7 @@ async fn leave_ride(
     headers: HeaderMap,
     Path(ride_id): Path<Uuid>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let role: Option<String> = sqlx::query_scalar("SELECT role FROM ride_participants WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL")
         .bind(ride_id).bind(claims.sub).fetch_optional(&state.pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
@@ -518,7 +725,7 @@ async fn remove_participant(
     headers: HeaderMap,
     Path((ride_id, participant_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let mut tx = state
         .pool
         .begin()
@@ -568,12 +775,74 @@ async fn remove_participant(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn transfer_host(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ride_id): Path<Uuid>,
+    Json(request): Json<TransferHostRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    let claims = claims_from_headers(&headers, &state).await?;
+    if request.participant_id == claims.sub {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "choose another active rider",
+        ));
+    }
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let current_host: Option<Uuid> = sqlx::query_scalar(
+        "SELECT host_id FROM rides WHERE id = $1 AND status = 'active' FOR UPDATE",
+    )
+    .bind(ride_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "ride lookup failed"))?;
+    if current_host != Some(claims.sub) {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "only the ride host can transfer host control",
+        ));
+    }
+    let target_active: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_participants WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL)")
+        .bind(ride_id).bind(request.participant_id).fetch_one(&mut *tx).await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "participant lookup failed"))?;
+    if !target_active {
+        return Err(error(StatusCode::NOT_FOUND, "active rider not found"));
+    }
+    sqlx::query("UPDATE ride_participants SET role = CASE WHEN user_id = $2 THEN 'host' ELSE 'rider' END WHERE ride_id = $1 AND user_id IN ($2, $3) AND left_at IS NULL")
+        .bind(ride_id).bind(request.participant_id).bind(claims.sub).execute(&mut *tx).await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "host transfer failed"))?;
+    sqlx::query("UPDATE rides SET host_id = $2 WHERE id = $1")
+        .bind(ride_id)
+        .bind(request.participant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "host transfer failed"))?;
+    tx.commit().await.map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not save host transfer",
+        )
+    })?;
+    let _ = state.events.send(RideEvent::HostTransferred {
+        event_id: Uuid::new_v4(),
+        occurred_at: Utc::now(),
+        ride_id,
+        from_user_id: claims.sub,
+        to_user_id: request.participant_id,
+    });
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn end_ride(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(ride_id): Path<Uuid>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let mut tx = state
         .pool
         .begin()
@@ -608,7 +877,7 @@ async fn update_location(
     Path(ride_id): Path<Uuid>,
     Json(request): Json<LocationRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let active: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_participants WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL)")
         .bind(ride_id).bind(claims.sub).fetch_one(&state.pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
@@ -683,7 +952,7 @@ async fn update_music_settings(
     Path(ride_id): Path<Uuid>,
     Json(request): Json<MusicSettingsRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let result = sqlx::query("UPDATE rides SET music_enabled=$3, music_allow_all=($3 AND $4) WHERE id=$1 AND host_id=$2 AND status='active'")
         .bind(ride_id).bind(claims.sub).bind(request.enabled).bind(request.allow_all)
         .execute(&state.pool).await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "music settings update failed"))?;
@@ -707,7 +976,7 @@ async fn set_music_permission(
     Path((ride_id, participant_id)): Path<(Uuid, Uuid)>,
     Json(request): Json<MusicPermissionRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let host: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM rides WHERE id=$1 AND host_id=$2 AND status='active' AND music_enabled)")
         .bind(ride_id).bind(claims.sub).fetch_one(&state.pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "music permission update failed"))?;
@@ -732,7 +1001,7 @@ async fn add_queue_entry(
     Path(ride_id): Path<Uuid>,
     Json(request): Json<QueueAddRequest>,
 ) -> Result<(StatusCode, Json<Uuid>), (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     if !music_controller(&state.pool, ride_id, claims.sub).await? {
         return Err(error(
             StatusCode::FORBIDDEN,
@@ -770,7 +1039,7 @@ async fn get_queue(
     headers: HeaderMap,
     Path(ride_id): Path<Uuid>,
 ) -> Result<Json<QueueResponse>, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_participants WHERE ride_id=$1 AND user_id=$2 AND left_at IS NULL)")
         .bind(ride_id).bind(claims.sub).fetch_one(&state.pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "queue lookup failed"))?;
@@ -810,7 +1079,7 @@ async fn remove_queue_entry(
     headers: HeaderMap,
     Path((ride_id, entry_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     if !music_controller(&state.pool, ride_id, claims.sub).await? {
         return Err(error(
             StatusCode::FORBIDDEN,
@@ -845,7 +1114,7 @@ async fn vote_queue_entry(
     Path(ride_id): Path<Uuid>,
     Json(request): Json<QueueVoteRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     if !music_controller(&state.pool, ride_id, claims.sub).await? {
         return Err(error(
             StatusCode::FORBIDDEN,
@@ -894,7 +1163,7 @@ async fn send_music_command(
     Path(ride_id): Path<Uuid>,
     Json(request): Json<MusicCommandRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     if !music_controller(&state.pool, ride_id, claims.sub).await? {
         return Err(error(
             StatusCode::FORBIDDEN,
@@ -924,7 +1193,7 @@ async fn report_playback(
     Path(ride_id): Path<Uuid>,
     Json(request): Json<PlaybackReportRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let host: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM rides WHERE id=$1 AND host_id=$2 AND status='active' AND music_enabled)")
         .bind(ride_id).bind(claims.sub).fetch_one(&state.pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "playback report failed"))?;
@@ -967,7 +1236,7 @@ async fn get_playback(
     headers: HeaderMap,
     Path(ride_id): Path<Uuid>,
 ) -> Result<Json<PlaybackSnapshot>, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_participants WHERE ride_id=$1 AND user_id=$2 AND left_at IS NULL)")
         .bind(ride_id).bind(claims.sub).fetch_one(&state.pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "playback lookup failed"))?;
@@ -1008,7 +1277,7 @@ async fn websocket(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorBody>)> {
-    let claims = claims_from_headers(&headers, &state)?;
+    let claims = claims_from_headers(&headers, &state).await?;
     let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_participants WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL)")
         .bind(ride_id).bind(claims.sub).fetch_one(&state.pool).await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
@@ -1030,6 +1299,7 @@ async fn websocket_session(mut socket: WebSocket, state: AppState, ride_id: Uuid
                     RideEvent::ParticipantJoined { ride_id: id, .. }
                     | RideEvent::ParticipantLeft { ride_id: id, .. }
                     | RideEvent::LocationUpdated { ride_id: id, .. }
+                    | RideEvent::HostTransferred { ride_id: id, .. }
                     | RideEvent::MusicCommand { ride_id: id, .. }
                     | RideEvent::MusicChanged { ride_id: id, .. } => *id == ride_id,
                 };
@@ -1087,9 +1357,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = Router::new()
         .route("/health", get(health))
-        .route("/api/auth/register", post(register))
-        .route("/api/auth/login", post(login))
+        .route(
+            "/api/guest/session",
+            post(create_guest_session).delete(revoke_guest_session),
+        )
+        .route("/api/guest/profile", post(update_guest_profile))
         .route("/api/rides", post(create_ride))
+        .route("/api/rides/public", get(list_public_rides))
+        .route("/api/rides/join", post(join_by_code))
         .route("/api/rides/{ride_id}", get(get_ride))
         .route("/api/rides/{ride_id}/participants", post(join_ride))
         .route("/api/rides/{ride_id}/leave", post(leave_ride))
@@ -1097,6 +1372,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/rides/{ride_id}/participants/{participant_id}",
             axum::routing::delete(remove_participant),
         )
+        .route("/api/rides/{ride_id}/host", post(transfer_host))
         .route("/api/rides/{ride_id}/end", post(end_ride))
         .route("/api/rides/{ride_id}/location", post(update_location))
         .route(
@@ -1132,4 +1408,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(%address, "Rust ride service is listening");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_codes_have_64_bits_and_normalize_for_typing() {
+        let code = new_invite_code().unwrap();
+        assert_eq!(code.len(), 16);
+        assert!(
+            code.chars()
+                .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_lowercase())
+        );
+        assert_eq!(
+            normalize_invite_code(&format!(
+                "{}-{}-{}-{}",
+                &code[0..4],
+                &code[4..8],
+                &code[8..12],
+                &code[12..16]
+            )),
+            Some(code)
+        );
+        assert_eq!(normalize_invite_code("too-short"), None);
+    }
+
+    #[test]
+    fn guest_and_ride_names_are_validated_separately() {
+        assert!(valid_display_name("Night Owl"));
+        assert!(!valid_display_name(&"x".repeat(41)));
+        assert!(valid_ride_name(&"R".repeat(80)));
+        assert!(!valid_ride_name("   "));
+    }
 }

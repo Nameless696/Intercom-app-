@@ -97,7 +97,11 @@ pub struct Participant {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ride {
     pub id: Uuid,
+    pub invite_code: String,
+    pub invite_expires_at: DateTime<Utc>,
     pub name: String,
+    pub description: String,
+    pub is_public: bool,
     pub host_id: ParticipantId,
     pub config: RideConfig,
     pub music_enabled: bool,
@@ -134,7 +138,13 @@ impl Ride {
         validate_name(&host_name)?;
         Ok(Self {
             id: Uuid::new_v4(),
+            invite_code: Uuid::new_v4().simple().to_string()[..16]
+                .to_owned()
+                .to_uppercase(),
+            invite_expires_at: now + Duration::days(7),
             name,
+            description: String::new(),
+            is_public: false,
             host_id,
             config,
             music_enabled: false,

@@ -2,84 +2,100 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#111416">
-  <title>Ride Voice · Group Rides</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101310">
+  <meta name="description" content="RideVoice helps motorcycle groups stay connected on the road.">
+  <title>RideVoice — Ride together</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<main class="app">
-  <header><span class="mark">RV</span><span>RIDE VOICE</span><small>GROUP RIDES</small></header>
-  <section class="intro"><p class="eyebrow">RIDE TOGETHER</p><h1>Group rides,<br>in sync.</h1><p>Coordinate the group while the host keeps their focus on the road.</p></section>
-  <nav class="tabs"><button class="tab active" data-view="group">Group ride</button><a class="tab" href="/voice.html">Helmet voice</a></nav>
-  <div id="apiNotice" class="notice">Checking the Rust ride service…</div>
-  <section id="authPanel" class="panel">
-    <div class="auth-tabs"><button id="loginTab" class="subtab active">Sign in</button><button id="registerTab" class="subtab">Create account</button></div>
-    <form id="authForm">
-      <label for="email">Email</label><input id="email" type="email" autocomplete="email" required>
-      <label for="password">Password</label><input id="password" type="password" minlength="12" autocomplete="current-password" required>
-      <div id="nameField" hidden><label for="displayName">Name shown to riders</label><input id="displayName" maxlength="80" autocomplete="name"></div>
-      <button id="authSubmit" class="primary">Sign in</button>
-      <p id="authError" class="error" role="alert"></p>
+<main class="app-shell">
+  <header class="topbar">
+    <a class="brand" href="#home" aria-label="RideVoice home"><span class="brand-mark">R</span><span>ridevoice</span></a>
+    <div class="topbar-actions"><span class="live-dot" aria-hidden="true"></span><span class="small-label">RIDE TOGETHER</span><button id="headerProfile" class="avatar avatar-small" aria-label="Open profile">?</button></div>
+  </header>
+
+  <div id="serviceNotice" class="service-notice" role="status" aria-live="polite">Connecting to RideVoice…</div>
+
+  <section id="guestGate" class="guest-gate" hidden>
+    <div class="gate-orbit" aria-hidden="true"><span>R</span></div>
+    <p class="eyebrow">YOUR PEOPLE. YOUR PACE.</p>
+    <h1>Ride together.<br><em>Stay in sync.</em></h1>
+    <p class="lede">Give your riding crew a name and get straight to the ride.</p>
+    <form id="guestForm" class="guest-form">
+      <label for="guestName">What should riders call you?</label>
+      <div class="input-wrap"><span class="input-symbol" aria-hidden="true">@</span><input id="guestName" maxlength="40" autocomplete="nickname" placeholder="Your riding name" required></div>
+      <button class="button button-primary button-wide" type="submit">Continue as guest <span aria-hidden="true">↗</span></button>
+      <p class="fine-print">No email or password. Your guest session stays on this device.</p>
+      <p id="guestError" class="inline-error" role="alert"></p>
     </form>
   </section>
-  <section id="homePanel" class="panel" hidden>
-    <div class="welcome"><div><p class="eyebrow">SIGNED IN</p><h2 id="welcomeName"></h2></div><button id="signOut" class="quiet">Sign out</button></div>
-    <div class="section-heading"><h2>Start a ride</h2><p>Choose the group size and rider separation limit.</p></div>
-    <form id="createForm" class="form-grid">
-      <label for="rideName">Ride name</label><input id="rideName" maxlength="80" value="Weekend ride" required>
-      <div class="two-col"><div><label for="capacity">Maximum riders</label><input id="capacity" type="number" min="2" max="50" value="15" required></div><div><label for="range">Separation limit</label><select id="range"><option value="500">500 metres</option><option value="1000" selected>1 kilometre</option><option value="2000">2 kilometres</option></select></div></div>
-      <button class="primary">Create group ride</button>
-    </form>
-    <div class="divider">JOIN AN ACTIVE RIDE</div>
-    <form id="joinForm"><label for="rideId">Ride ID</label><div class="inline"><input id="rideId" placeholder="Paste ride ID" required><button class="secondary">Join</button></div></form>
-    <p id="homeError" class="error" role="alert"></p>
-  </section>
-  <section id="ridePanel" hidden>
-    <div class="panel group-card">
-      <div class="ride-title"><div><p class="eyebrow">ACTIVE GROUP</p><h2 id="rideNameTitle"></h2><p id="hostLine" class="muted"></p></div><button id="leaveRide" class="quiet">Leave</button></div>
-      <div class="capacity"><strong id="capacityCount">—</strong><span id="slots">—</span></div>
-      <div class="capacity-bar"><span id="capacityBar"></span></div>
-      <p id="fullNotice" class="full-notice" hidden>Ride is full</p>
-      <p class="ride-id">Ride ID <code id="rideIdLabel"></code></p>
-    </div>
-    <div class="panel">
-      <div class="section-heading"><h2>Rider range</h2><p>Straight-line GPS estimates · not road distance</p></div>
-      <div id="rangeSummary" class="range-summary">Location sharing is off.</div>
-      <div id="riderList" class="rider-list"></div>
-      <label class="check"><input id="shareLocation" type="checkbox"> Share my location while this ride is active</label>
-      <p class="fine">Locations are cleared when sharing is turned off. A stale update is shown with its age.</p>
-    </div>
-    <div class="panel">
-      <div class="section-heading"><h2>Group music</h2><p>Commands go to the host. Playback depends on a provider adapter on their device.</p></div>
-      <div id="playbackCard" class="playback">No playback state reported by the host.</div>
-      <div id="hostMusicSettings" hidden>
-        <label class="check"><input id="musicEnabled" type="checkbox"> Allow group music control</label>
-        <label class="check"><input id="allowAll" type="checkbox"> Let every rider control playback</label>
-        <button id="saveMusic" class="secondary">Save music settings</button>
-      </div>
-      <div id="musicControls" class="music-controls">
-        <button data-command="Previous">Previous</button><button data-command="Play">Play</button><button data-command="Pause">Pause</button><button data-command="Next">Next</button>
-      </div>
-      <form id="queueForm" class="form-grid">
-        <h3>Add a track request</h3>
-        <label for="provider">Provider</label><select id="provider"><option value="host_provider">Host device provider</option></select>
-        <label for="trackId">Provider track ID</label><input id="trackId" required maxlength="300">
-        <label for="trackTitle">Track title</label><input id="trackTitle" required maxlength="300">
-        <label for="trackArtist">Artist</label><input id="trackArtist" required maxlength="300">
-        <button class="secondary">Add to queue</button>
+
+  <div id="appContent" hidden>
+    <section id="homeView" class="view view-home">
+      <div class="welcome-row"><div><p class="eyebrow">YOUR RIDE SPACE</p><h1>Hey, <span id="welcomeName">rider</span><span class="wave" aria-hidden="true">✳</span></h1></div><div id="welcomeAvatar" class="avatar avatar-large">R</div></div>
+      <p class="lede">Good rides are better together.</p>
+      <button id="homeCreate" class="create-hero" type="button"><span class="create-icon" aria-hidden="true">＋</span><span><strong>Start a group ride</strong><small>Set the plan. Share your invite.</small></span><span class="arrow" aria-hidden="true">↗</span></button>
+      <div class="section-row"><div><p class="eyebrow">YOUR CREW</p><h2>Join the ride</h2></div><span class="section-index">01</span></div>
+      <form id="joinForm" class="join-card">
+        <div class="join-copy"><span class="join-symbol" aria-hidden="true">↗</span><div><strong>Got an invite?</strong><small>Enter your crew’s 16-character code.</small></div></div>
+        <div class="join-entry"><input id="inviteCode" maxlength="19" autocomplete="off" placeholder="A1B2-C3D4-E5F6-7890" aria-label="Ride invitation code" required><button class="button button-light" type="submit">Join</button></div>
+        <p id="joinError" class="inline-error" role="alert"></p>
       </form>
-      <div class="section-heading queue-heading"><h3>Shared queue</h3><button id="refreshQueue" class="quiet">Refresh</button></div>
-      <div id="queueList" class="queue-list"></div>
-      <p id="musicError" class="error" role="alert"></p>
-    </div>
-    <div class="panel">
-      <div class="section-heading"><h2>Riders</h2><p>Host is listed first.</p></div>
-      <div id="memberList" class="member-list"></div>
-      <button id="endRide" class="danger" hidden>End ride</button>
-    </div>
-  </section>
-  <footer>Set up while stopped. Don’t use your phone while riding.</footer>
+      <div class="section-row explore-prompt"><div><p class="eyebrow">MEET THE COMMUNITY</p><h2>Find your next ride</h2></div><button class="text-button" data-nav="explore" type="button">Explore <span aria-hidden="true">→</span></button></div>
+      <div id="homeRideState" class="home-ride-state" hidden></div>
+    </section>
+
+    <section id="createView" class="view" hidden>
+      <button class="back-button" data-nav="home" type="button"><span aria-hidden="true">←</span> Home</button>
+      <p class="eyebrow">MAKE IT A CREW THING</p><h1>Set up your<br><em>next ride.</em></h1>
+      <form id="createForm" class="create-form">
+        <label for="rideName">Ride name</label><input id="rideName" maxlength="80" placeholder="Sunday mountain loop" value="Weekend ride" required>
+        <label for="rideDescription">A little about it <span class="optional">OPTIONAL</span></label><textarea id="rideDescription" maxlength="280" rows="2" placeholder="Meetup details or the vibe"></textarea>
+        <div class="form-split"><div><label for="capacity">Crew size</label><div class="number-control"><button type="button" data-capacity="-1" aria-label="Decrease maximum riders">−</button><input id="capacity" type="number" min="2" max="50" value="15" required><button type="button" data-capacity="1" aria-label="Increase maximum riders">+</button></div><small>Up to 50 riders</small></div><div><label for="range">Max separation</label><select id="range"><option value="500">500 m</option><option value="1000" selected>1 km</option><option value="2000">2 km</option></select><small>Straight-line GPS estimate</small></div></div>
+        <div class="setting-card"><div><strong>Collaborative music</strong><small>Let your crew request playback controls.</small></div><label class="switch"><input id="musicEnabled" type="checkbox"><span></span></label></div>
+        <div id="musicAudience" class="setting-card setting-sub" hidden><div><strong>Who can control?</strong><small>Give every rider control or manage access later.</small></div><label class="switch"><input id="allowAll" type="checkbox" checked><span></span></label></div>
+        <div class="setting-card"><div><strong>List in Explore</strong><small>Show ride name and crew count. Never GPS.</small></div><label class="switch"><input id="isPublic" type="checkbox"><span></span></label></div>
+        <p id="createError" class="inline-error" role="alert"></p>
+        <button id="createSubmit" class="button button-primary button-wide" type="submit">Create ride <span aria-hidden="true">↗</span></button>
+        <p class="fine-print">Creating a ride makes you its host. You can end it or hand over host controls.</p>
+      </form>
+    </section>
+
+    <section id="exploreView" class="view" hidden>
+      <p class="eyebrow">OPEN ROADS, OPEN CREWS</p><h1>Explore<br><em>rides.</em></h1>
+      <p class="lede">Public rides shared by their hosts. Private crew locations stay private.</p>
+      <div id="publicRides" class="public-rides"></div>
+    </section>
+
+    <section id="activeView" class="view" hidden>
+      <button class="back-button" data-nav="home" type="button"><span aria-hidden="true">←</span> Home</button>
+      <div class="active-heading"><div><p class="eyebrow">CREW IS ROLLING</p><h1 id="activeRideName">Your ride</h1><p id="activeHost" class="lede"></p></div><span class="ride-live-pill"><i></i> ACTIVE</span></div>
+      <article class="capacity-card"><div><strong id="capacityCount">—</strong><span id="slots">—</span></div><div class="progress-track"><span id="capacityBar"></span></div><p id="fullNotice" hidden>CREW IS FULL</p><div class="invite-row"><div><span class="caption">YOUR CREW CODE</span><strong id="rideInviteCode">—</strong><small id="inviteExpiry"></small></div><button id="shareInvite" class="button button-light" type="button">Share invite</button></div></article>
+      <article class="map-card"><div class="map-head"><div><p class="eyebrow">THE SPACING</p><h2>Rider range</h2></div><span class="map-tag">GPS · STRAIGHT LINE</span></div><div id="mapSurface" class="map-surface"><div class="map-grid" aria-hidden="true"></div><div class="map-message"><span class="map-pin" aria-hidden="true">⌖</span><strong id="mapTitle">Map provider not configured</strong><small id="rangeSummary">Live markers appear when riders opt in to location sharing.</small></div></div><div id="riderList" class="rider-list"></div><label class="location-opt"><span><strong>Share my location</strong><small>Only for this active ride. Stop any time.</small></span><span class="switch"><input id="shareLocation" type="checkbox"><span></span></span></label></article>
+      <article class="music-card"><div class="map-head"><div><p class="eyebrow">THE SOUNDTRACK</p><h2>Group music</h2></div><span class="music-status" id="musicStatus">OFF</span></div><div id="playbackCard" class="playback"><span class="record-art" aria-hidden="true">♪</span><div><strong>No playback reported</strong><small>Host playback adapter not connected</small></div></div><div id="hostMusicSettings" class="host-music-settings" hidden><label class="location-opt"><span><strong>Remote controls</strong><small>Enable or disable crew playback control.</small></span><span class="switch"><input id="musicEnabledActive" type="checkbox"><span></span></span></label><label class="location-opt"><span><strong>Allow everyone</strong><small>Otherwise approve riders below.</small></span><span class="switch"><input id="allowAllActive" type="checkbox"><span></span></span></label><button id="saveMusic" class="button button-light" type="button">Save music access</button></div><div id="musicControls" class="music-controls"><button data-command="Previous" aria-label="Previous track">|←</button><button data-command="Play" aria-label="Play">▶</button><button data-command="Pause" aria-label="Pause">Ⅱ</button><button data-command="Next" aria-label="Next track">→|</button></div><form id="queueForm" class="queue-form"><p class="eyebrow">ADD TO THE QUEUE</p><div class="form-split"><input id="trackTitle" placeholder="Track title" maxlength="300" required aria-label="Track title"><input id="trackArtist" placeholder="Artist" maxlength="300" required aria-label="Track artist"></div><input id="trackId" placeholder="Provider track ID" maxlength="300" required aria-label="Provider track ID"><button class="button button-light" type="submit">Add request</button></form><div class="section-row queue-title"><h3>Up next</h3><button id="refreshQueue" class="text-button" type="button">Refresh</button></div><div id="queueList" class="queue-list"></div><p id="musicError" class="inline-error" role="alert"></p></article>
+      <article class="crew-card"><div class="section-row"><div><p class="eyebrow">YOUR PEOPLE</p><h2>Crew</h2></div><span id="crewCount" class="section-index"></span></div><div id="memberList" class="member-list"></div><button id="endRide" class="button button-danger" type="button" hidden>End this ride</button></article>
+      <p class="safety-note">Set up while stopped. Keep attention on the road.</p>
+    </section>
+
+    <section id="profileView" class="view" hidden>
+      <p class="eyebrow">YOUR LOCAL PROFILE</p><h1>Rider<br><em>profile.</em></h1>
+      <div class="profile-card"><div id="profileAvatar" class="avatar avatar-profile">R</div><div><strong id="profileName">Guest rider</strong><small>GUEST · ON THIS DEVICE</small></div></div>
+      <form id="profileForm" class="profile-form"><label for="profileNameInput">Display name</label><input id="profileNameInput" maxlength="40" required><button class="button button-light" type="submit">Save name</button><p id="profileError" class="inline-error" role="alert"></p></form>
+      <div class="guest-id-card"><span class="caption">GUEST ID</span><code id="guestId">—</code><p>This random ID connects your ride session. No email or phone number is stored for guest access.</p></div>
+      <div class="setting-card"><div><strong>Location privacy</strong><small>Sharing is opt-in and stops when you leave or end a ride.</small></div><span class="privacy-mark" aria-label="Private">◉</span></div>
+      <div class="about-card"><p class="eyebrow">BUILT IN THE OPEN</p><strong>RideVoice is open source.</strong><p>Made for riding crews. Source, setup and contribution guides are in the repository.</p><a href="https://github.com/Nameless696/Intercom-app-" target="_blank" rel="noreferrer">View the project <span aria-hidden="true">↗</span></a></div>
+      <button id="revokeSession" class="text-button revoke" type="button">End this guest session on this device</button>
+    </section>
+  </div>
+
+  <nav id="bottomNav" class="bottom-nav" aria-label="Main navigation" hidden>
+    <button class="nav-item active" data-nav="home" aria-label="Home" type="button"><span aria-hidden="true">⌂</span><small>Home</small></button>
+    <button class="nav-item" data-nav="explore" aria-label="Explore public rides" type="button"><span aria-hidden="true">⌕</span><small>Explore</small></button>
+    <button class="nav-create" data-nav="create" aria-label="Create a ride" type="button"><span aria-hidden="true">＋</span></button>
+    <button class="nav-item" data-nav="active" aria-label="Active ride" type="button"><span aria-hidden="true">◉</span><small>Ride</small></button>
+    <button class="nav-item" data-nav="profile" aria-label="Profile" type="button"><span aria-hidden="true">◎</span><small>Profile</small></button>
+  </nav>
 </main>
 <script src="/app.js"></script>
 </body>

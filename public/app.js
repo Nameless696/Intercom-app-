@@ -1,55 +1,337 @@
 (() => {
   const $ = (id) => document.getElementById(id);
-  const apiBase = new URLSearchParams(location.search).get('api') || localStorage.getItem('rideApi') || 'http://localhost:8080';
-  let token = localStorage.getItem('rideToken');
-  let user = JSON.parse(localStorage.getItem('rideUser') || 'null');
+  const apiBase = new URLSearchParams(location.search).get('api') || localStorage.getItem('rideApi') || `${location.protocol}//${location.hostname}:8080`;
+  let guest = readGuest();
   let ride = null;
-  let registering = false;
+  let activeView = 'home';
+  let refreshTimer = null;
   let locationWatch = null;
-  let timer;
-  const api = async (path, options = {}) => {
-    const response = await fetch(`${apiBase}${path}`, { ...options, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.headers || {}) } });
-    if (!response.ok) { let body = {}; try { body = await response.json(); } catch {} throw new Error(body.error || `Request failed (${response.status})`); }
-    return response.status === 204 ? null : response.json();
-  };
-  const request = (method, body) => ({ method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  function notice(text, bad = false) { $('apiNotice').textContent = text; $('apiNotice').classList.toggle('bad', bad); }
-  function show() { $('authPanel').hidden = !!user; $('homePanel').hidden = !user || !!ride; $('ridePanel').hidden = !ride; if (user) $('welcomeName').textContent = user.display_name; }
-  function error(id, e) { $(id).textContent = e.message || String(e); }
-  function setMode(value) { registering = value; $('loginTab').classList.toggle('active', !value); $('registerTab').classList.toggle('active', value); $('nameField').hidden = !value; $('displayName').required = value; $('authSubmit').textContent = value ? 'Create account' : 'Sign in'; $('password').autocomplete = value ? 'new-password' : 'current-password'; }
-  $('loginTab').onclick = () => setMode(false); $('registerTab').onclick = () => setMode(true);
-  $('authForm').onsubmit = async (e) => { e.preventDefault(); $('authError').textContent = ''; try { const path = registering ? '/api/auth/register' : '/api/auth/login'; const data = await api(path, request('POST', { email: $('email').value.trim(), password: $('password').value, ...(registering ? {display_name: $('displayName').value.trim()} : {}) })); token = data.access_token; user = { id: data.user_id, display_name: data.display_name }; localStorage.setItem('rideToken', token); localStorage.setItem('rideUser', JSON.stringify(user)); show(); notice('Connected to the Rust ride service.'); } catch (e) { error('authError', e); } };
-  $('signOut').onclick = () => { token = user = ride = null; clearInterval(timer); localStorage.removeItem('rideToken'); localStorage.removeItem('rideUser'); show(); };
-  async function loadRide(id) { ride = await api(`/api/rides/${id}`); show(); render(); await refreshMusic(); clearInterval(timer); timer = setInterval(async () => { if (!ride) return; try { ride = await api(`/api/rides/${ride.id}`); render(); await refreshMusic(); } catch (e) { notice(`Ride refresh failed: ${e.message}`, true); } }, 5000); }
-  $('createForm').onsubmit = async (e) => { e.preventDefault(); $('homeError').textContent = ''; try { const data = await api('/api/rides', request('POST', { name: $('rideName').value.trim(), max_participants: Number($('capacity').value), max_separation_meters: Number($('range').value) })); ride = data; show(); render(); startPolling(); } catch (x) { error('homeError', x); } };
-  $('joinForm').onsubmit = async (e) => { e.preventDefault(); const id = $('rideId').value.trim(); $('homeError').textContent = ''; try { ride = await api(`/api/rides/${id}/participants`, request('POST')); show(); render(); startPolling(); } catch (x) { error('homeError', x); } };
-  function startPolling() { clearInterval(timer); timer = setInterval(async () => { if (!ride) return; try { ride = await api(`/api/rides/${ride.id}`); render(); await refreshMusic(); } catch (e) { notice(`Ride refresh failed: ${e.message}`, true); } }, 5000); refreshMusic(); }
-  $('leaveRide').onclick = async () => { try { await api(`/api/rides/${ride.id}/leave`, request('POST')); ride = null; clearInterval(timer); show(); } catch (e) { notice(e.message, true); } };
-  $('endRide').onclick = async () => { if (!confirm('End this ride for everyone?')) return; try { await api(`/api/rides/${ride.id}/end`, request('POST')); ride = null; clearInterval(timer); show(); } catch (e) { notice(e.message, true); } };
-  function distance(a,b) { const rad = n => n * Math.PI / 180, dLat=rad(b.latitude-a.latitude), dLon=rad(b.longitude-a.longitude), x=Math.sin(dLat/2)**2+Math.cos(rad(a.latitude))*Math.cos(rad(b.latitude))*Math.sin(dLon/2)**2; return 6371000*2*Math.atan2(Math.sqrt(x),Math.sqrt(1-x)); }
-  const distText = m => m < 1000 ? `${Math.round(m)} m` : `${(m/1000).toFixed(1)} km`;
-  function render() {
-    if (!ride) return;
-    const people = ride.participants || [], host = people.find(p => p.role === 'Host'), max = ride.config.max_participants, count = people.length;
-    $('rideNameTitle').textContent = ride.name; $('hostLine').textContent = `Host: ${host?.display_name || 'Unknown'}`; $('rideIdLabel').textContent = ride.id;
-    $('capacityCount').textContent = `${count} / ${max} riders joined`; $('slots').textContent = count >= max ? 'Group full' : `${max-count} slots available`; $('fullNotice').hidden = count < max; $('capacityBar').style.width = `${Math.min(100,count/max*100)}%`;
-    const mineHost = ride.host_id === user.id; $('endRide').hidden = !mineHost; $('hostMusicSettings').hidden = !mineHost;
-    if (mineHost) { $('musicEnabled').onchange = () => {}; }
-    $('memberList').innerHTML = people.map(p => { const d = host?.last_location && p.last_location ? distText(distance(host.last_location,p.last_location)) : 'Location unavailable'; return `<div class="member"><div><strong>${esc(p.display_name)}${p.role==='Host'?' · Host':''}</strong><small>${p.connected?'Online':'Offline'} · ${p.location_sharing?esc(d):'Location off'}</small></div>${mineHost && p.role!=='Host'?`<div class="member-actions"><button class="quiet" data-permission="${p.id}" data-allowed="${!p.music_control_allowed}">${p.music_control_allowed?'Revoke music':'Allow music'}</button><button class="quiet" data-remove="${p.id}">Remove</button></div>`:''}</div>`; }).join('') || '<p>No riders yet.</p>';
-    document.querySelectorAll('[data-permission]').forEach(b => b.onclick = async () => { try { await api(`/api/rides/${ride.id}/music/permissions/${b.dataset.permission}`,request('POST',{allowed:b.dataset.allowed==='true'})); ride=await api(`/api/rides/${ride.id}`); render(); } catch(e) { notice(e.message,true); } });
-    document.querySelectorAll('[data-remove]').forEach(b => b.onclick = async () => { try { await api(`/api/rides/${ride.id}/participants/${b.dataset.remove}`, {method:'DELETE'}); ride=await api(`/api/rides/${ride.id}`); render(); } catch(e) { notice(e.message,true); } });
-    const loc = people.filter(p=>p.location_sharing&&p.last_location); $('rangeSummary').textContent = loc.length ? `${loc.length} rider location${loc.length===1?'':'s'} shared. Distances are straight-line GPS estimates; readings may be stale or inaccurate.` : 'No rider locations are currently shared.';
-    $('riderList').innerHTML = people.map(p => { const fix=p.last_location; const age=fix?Math.max(0,Math.round((Date.now()-Date.parse(fix.recorded_at))/1000)):null; const d=fix&&host?.last_location?distText(distance(host.last_location,fix)):''; return `<div class="member"><div><strong>${esc(p.display_name)}</strong><small>${fix&&p.location_sharing?`${esc(d)} from host · ${age<90?'updated '+age+'s ago':'stale location · '+Math.floor(age/60)+'m ago'} · ±${Math.round(fix.accuracy_meters)}m`:'Location unavailable'}</small></div></div>`; }).join('');
-    $('shareLocation').checked = !!people.find(p=>p.id===user.id)?.location_sharing;
-    $('musicEnabled').checked = !!ride.music_enabled; $('allowAll').checked = !!ride.music_allow_all;
+  let busy = false;
+
+  function readGuest() {
+    try { return JSON.parse(localStorage.getItem('rideGuest') || 'null'); }
+    catch { localStorage.removeItem('rideGuest'); return null; }
   }
-  $('shareLocation').onchange = async () => { const enabled=$('shareLocation').checked; try { await api(`/api/rides/${ride.id}/location`,request('POST',{enabled,fix:null})); if(!enabled && locationWatch !== null) { navigator.geolocation?.clearWatch(locationWatch); locationWatch=null; } if(enabled && navigator.geolocation) locationWatch = navigator.geolocation.watchPosition(async pos=>{ if(!ride||!$('shareLocation').checked)return; try { await api(`/api/rides/${ride.id}/location`,request('POST',{enabled:true,fix:{latitude:pos.coords.latitude,longitude:pos.coords.longitude,accuracy_meters:pos.coords.accuracy,recorded_at:new Date(pos.timestamp).toISOString()}})); } catch(e){notice(`Location update: ${e.message}`,true);} },e=>notice(`Location unavailable: ${e.message}`,true),{enableHighAccuracy:false,maximumAge:10000,timeout:20000}); } catch(e){notice(e.message,true);} };
-  $('saveMusic').onclick = async () => { try { await api(`/api/rides/${ride.id}/music/settings`,request('POST',{enabled:$('musicEnabled').checked,allow_all:$('allowAll').checked})); notice('Music permissions saved.'); } catch(e){notice(e.message,true);} };
-  $('musicControls').querySelectorAll('[data-command]').forEach(b=>b.onclick=async()=>{ try { await api(`/api/rides/${ride.id}/music/command`,request('POST',{command_id:crypto.randomUUID(),command:b.dataset.command})); notice('Command sent. The host device needs a supported playback adapter connected.'); } catch(e){error('musicError',e);} });
-  $('queueForm').onsubmit = async e => { e.preventDefault(); try { await api(`/api/rides/${ride.id}/music/queue`,request('POST',{provider:$('provider').value,track:{provider_id:$('trackId').value.trim(),title:$('trackTitle').value.trim(),artist:$('trackArtist').value.trim(),album:null,artwork_url:null}})); e.target.reset(); await refreshMusic(); } catch(x){error('musicError',x);} };
-  async function refreshMusic(){ if(!ride)return; try { const q=await api(`/api/rides/${ride.id}/music/queue`); $('queueList').innerHTML=q.entries.length?q.entries.map(x=>`<div class="member"><div><strong>${esc(x.track.title)}</strong><small>${esc(x.track.artist)} · added by ${esc(x.requester_name)} · ${x.votes} votes</small></div><button class="quiet" data-vote="${x.id}">Vote</button></div>`).join(''):'<p class="muted">Queue is empty.</p>'; document.querySelectorAll('[data-vote]').forEach(b=>b.onclick=async()=>{try{await api(`/api/rides/${ride.id}/music/vote`,request('POST',{entry_id:b.dataset.vote}));await refreshMusic();}catch(e){error('musicError',e);}}); try { const p=await api(`/api/rides/${ride.id}/music/playback`); $('playbackCard').innerHTML=`<strong>${esc(p.current_track?.title||'No track title')}</strong><small>${esc(p.current_track?.artist||p.provider)} · ${esc(p.state)} · updated ${new Date(p.updated_at).toLocaleTimeString()}</small>`; } catch { $('playbackCard').textContent='No playback state reported by the host.'; } } catch(e){$('queueList').textContent=e.message;} }
-  $('refreshQueue').onclick=refreshMusic;
-  async function init(){show(); try { const h=await fetch(`${apiBase}/health`); if(!h.ok)throw new Error(); notice('Rust ride service is reachable.'); } catch { notice(`Rust service not reachable at ${apiBase}. Start the backend and PostgreSQL, or open with ?api=https://your-service`,true); } if(token&&user){ try{ const id=new URLSearchParams(location.search).get('ride'); if(id)await loadRide(id); else show(); }catch(e){token=null;localStorage.removeItem('rideToken');notice(`Sign in again: ${e.message}`,true);show();} } }
+  const request = (method, body) => ({ method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  async function api(path, options = {}) {
+    let response;
+    try {
+      response = await fetch(`${apiBase}${path}`, { ...options, headers: { 'Content-Type': 'application/json', ...(guest?.session_token ? { Authorization: `Bearer ${guest.session_token}` } : {}), ...(options.headers || {}) } });
+    } catch {
+      throw new Error(`Ride service is offline at ${apiBase}. Start the Rust API and PostgreSQL, then try again.`);
+    }
+    if (!response.ok) {
+      let body = {};
+      try { body = await response.json(); } catch {}
+      throw new Error(body.error || `Request failed (${response.status})`);
+    }
+    return response.status === 204 ? null : response.json();
+  }
+  const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+  const initials = (name) => (name || 'R').trim().split(/\s+/).slice(0, 2).map((part) => part[0] || '').join('').toUpperCase() || 'R';
+  function setNotice(text, ok = false) { $('serviceNotice').textContent = text; $('serviceNotice').classList.toggle('ok', ok); }
+  function showApp() {
+    const hasGuest = !!guest?.session_token;
+    $('guestGate').hidden = hasGuest;
+    $('appContent').hidden = !hasGuest;
+    $('bottomNav').hidden = !hasGuest;
+    $('headerProfile').hidden = !hasGuest;
+    if (!hasGuest) return;
+    $('welcomeName').textContent = guest.display_name;
+    $('profileName').textContent = guest.display_name;
+    $('profileNameInput').value = guest.display_name;
+    $('guestId').textContent = guest.guest_id;
+    $('profileAvatar').textContent = initials(guest.display_name);
+    $('welcomeAvatar').textContent = initials(guest.display_name);
+    $('headerProfile').textContent = initials(guest.display_name);
+    navigate(activeView);
+  }
+  function navigate(name) {
+    if (name === 'active' && !ride) name = 'home';
+    if (name === 'create' && !ride) name = 'create';
+    activeView = name;
+    for (const page of ['home', 'create', 'explore', 'active', 'profile']) $(`${page}View`).hidden = name !== page;
+    document.querySelectorAll('[data-nav]').forEach((button) => button.classList.toggle('active', button.dataset.nav === name));
+    if (name === 'explore') loadPublicRides();
+    if (name === 'active' && ride) refreshMusic();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  function setBusy(button, value, label) {
+    button.disabled = value;
+    if (value) { button.dataset.previousLabel = button.innerHTML; button.textContent = label; }
+    else if (button.dataset.previousLabel) { button.innerHTML = button.dataset.previousLabel; delete button.dataset.previousLabel; }
+  }
+
+  $('guestForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = $('guestForm').querySelector('button[type="submit"]');
+    $('guestError').textContent = '';
+    if (busy) return;
+    busy = true; setBusy(button, true, 'Starting your guest session…');
+    try {
+      const result = await api('/api/guest/session', request('POST', { display_name: $('guestName').value.trim() }));
+      guest = { guest_id: result.guest_id, display_name: result.display_name, session_token: result.session_token, expires_at: Date.now() + result.expires_in * 1000 };
+      localStorage.setItem('rideGuest', JSON.stringify(guest));
+      showApp();
+      setNotice('You’re in. Your guest session is stored on this device.', true);
+      const invite = new URLSearchParams(location.search).get('invite');
+      if (invite) {
+        $('inviteCode').value = invite.match(/.{1,4}/g)?.join('-') || invite;
+        try { await joinWithCode(invite); }
+        catch { navigate('home'); }
+      }
+    } catch (error) { $('guestError').textContent = error.message; }
+    finally { busy = false; setBusy(button, false); }
+  });
+
+  $('createForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    $('createError').textContent = '';
+    const button = $('createSubmit');
+    if (busy) return;
+    busy = true; setBusy(button, true, 'Creating your ride…');
+    try {
+      ride = await api('/api/rides', request('POST', {
+        name: $('rideName').value.trim(),
+        description: $('rideDescription').value.trim(),
+        max_participants: Number($('capacity').value),
+        max_separation_meters: Number($('range').value),
+        is_public: $('isPublic').checked,
+        music_enabled: $('musicEnabled').checked,
+        music_allow_all: $('allowAll').checked,
+      }));
+      enterRide();
+    } catch (error) { $('createError').textContent = error.message; }
+    finally { busy = false; setBusy(button, false); }
+  });
+
+  async function joinWithCode(code) {
+    $('joinError').textContent = '';
+    try {
+      ride = await api('/api/rides/join', request('POST', { invite_code: code.trim() }));
+      enterRide();
+    } catch (error) { $('joinError').textContent = error.message; throw error; }
+  }
+  $('joinForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = $('joinForm').querySelector('button[type="submit"]');
+    if (busy) return;
+    busy = true; $('joinError').textContent = ''; setBusy(button, true, 'Joining…');
+    try { await joinWithCode($('inviteCode').value); }
+    catch {}
+    finally { busy = false; setBusy(button, false); }
+  });
+  $('inviteCode').addEventListener('input', () => {
+    const clean = $('inviteCode').value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
+    $('inviteCode').value = clean.match(/.{1,4}/g)?.join('-') || '';
+  });
+  function enterRide() {
+    localStorage.setItem('rideId', ride.id);
+    showApp();
+    renderRide();
+    navigate('active');
+    startPolling();
+    setNotice(`Joined ${ride.name}. Your crew is synced.`, true);
+  }
+  function startPolling() {
+    clearInterval(refreshTimer);
+    refreshTimer = setInterval(async () => {
+      if (!ride) return;
+      try { ride = await api(`/api/rides/${ride.id}`); renderRide(); if (activeView === 'active') await refreshMusic(); }
+      catch (error) { setNotice(`Ride update paused: ${error.message}`); }
+    }, 5000);
+  }
+  function stopLocation() {
+    if (locationWatch !== null && navigator.geolocation) navigator.geolocation.clearWatch(locationWatch);
+    locationWatch = null;
+  }
+  async function leaveRide(end = false) {
+    if (!ride) return;
+    const endpoint = end ? `/api/rides/${ride.id}/end` : `/api/rides/${ride.id}/leave`;
+    try {
+      await api(endpoint, request('POST'));
+      stopLocation(); clearInterval(refreshTimer); ride = null;
+      localStorage.removeItem('rideId');
+      renderRide(); navigate('home');
+      setNotice(end ? 'Ride ended. Location sharing has stopped.' : 'You left the ride. Location sharing has stopped.', true);
+    } catch (error) { setNotice(error.message); }
+  }
+  $('endRide').addEventListener('click', () => leaveRide(true));
+  $('headerProfile').addEventListener('click', () => navigate('profile'));
+  $('homeCreate').addEventListener('click', () => navigate('create'));
+  document.querySelectorAll('[data-nav]').forEach((button) => button.addEventListener('click', () => navigate(button.dataset.nav)));
+  document.querySelectorAll('[data-capacity]').forEach((button) => button.addEventListener('click', () => {
+    const next = Math.max(2, Math.min(50, Number($('capacity').value || 15) + Number(button.dataset.capacity)));
+    $('capacity').value = String(next);
+  }));
+  $('musicEnabled').addEventListener('change', () => { $('musicAudience').hidden = !$('musicEnabled').checked; });
+
+  function formatDistance(meters) { return meters < 1000 ? `${Math.round(meters)} m` : `${(meters / 1000).toFixed(1)} km`; }
+  function distance(a, b) {
+    const rad = (value) => value * Math.PI / 180;
+    const dLat = rad(b.latitude - a.latitude), dLon = rad(b.longitude - a.longitude);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.latitude)) * Math.cos(rad(b.latitude)) * Math.sin(dLon / 2) ** 2;
+    return 6_371_000 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+  }
+  function renderRide() {
+    if (!ride) {
+      $('homeRideState').hidden = true;
+      return;
+    }
+    const members = ride.participants || [];
+    const host = members.find((member) => member.role === 'Host');
+    const count = members.length;
+    const limit = ride.config.max_participants;
+    const isHost = ride.host_id === guest.guest_id;
+    $('homeRideState').hidden = false;
+    $('homeRideState').innerHTML = `<div class="join-card"><p class="eyebrow">ACTIVE RIDE</p><strong>${esc(ride.name)}</strong><p>${count} of ${limit} riders · ${esc(host?.display_name || 'Host')} leading</p><button class="button button-light" data-open-ride type="button">Open ride</button></div>`;
+    $('homeRideState').querySelector('[data-open-ride]').addEventListener('click', () => navigate('active'));
+    $('activeRideName').textContent = ride.name;
+    $('activeHost').textContent = `Hosted by ${host?.display_name || 'your crew'}`;
+    $('rideInviteCode').textContent = ride.invite_code.match(/.{1,4}/g)?.join('-') || ride.invite_code;
+    const inviteExpiry = new Date(ride.invite_expires_at);
+    $('inviteExpiry').textContent = `Valid until ${inviteExpiry.toLocaleDateString()}`;
+    $('capacityCount').textContent = `${count} / ${limit} riders`;
+    $('slots').textContent = count >= limit ? 'Crew full' : `${limit - count} spots open`;
+    $('fullNotice').hidden = count < limit;
+    $('capacityBar').style.width = `${Math.min(100, count / limit * 100)}%`;
+    $('crewCount').textContent = String(count).padStart(2, '0');
+    $('endRide').hidden = !isHost;
+    $('hostMusicSettings').hidden = !isHost;
+    $('musicStatus').textContent = ride.music_enabled ? 'ON' : 'OFF';
+    $('musicEnabledActive').checked = !!ride.music_enabled;
+    $('allowAllActive').checked = !!ride.music_allow_all;
+    const withLocation = members.filter((member) => member.location_sharing && member.last_location);
+    $('mapTitle').textContent = withLocation.length ? `${withLocation.length} rider location${withLocation.length === 1 ? '' : 's'} shared` : 'Map provider not configured';
+    $('rangeSummary').textContent = withLocation.length ? 'Distances are straight-line estimates, not road distances. Accuracy and update time are shown below.' : 'This screen has no map tiles connected yet. Shared GPS is listed with age and accuracy below; no location is fabricated.';
+    const hostFix = host?.last_location;
+    $('riderList').innerHTML = members.map((member) => {
+      const fix = member.last_location;
+      const age = fix ? Math.max(0, Math.floor((Date.now() - Date.parse(fix.recorded_at)) / 1000)) : null;
+      const fromHost = fix && hostFix ? `${formatDistance(distance(hostFix, fix))} from host` : 'Location unavailable';
+      const locationLabel = member.location_sharing && fix ? `${fromHost} · ${age < 90 ? `${age}s ago` : `stale ${Math.floor(age / 60)}m`} · ±${Math.round(fix.accuracy_meters)}m` : 'Location off';
+      const actions = isHost && member.id !== guest.guest_id ? `<div class="member-actions"><button data-permission="${member.id}" data-allowed="${!member.music_control_allowed}" type="button">${member.music_control_allowed ? 'Revoke music' : 'Allow music'}</button><button data-transfer="${member.id}" type="button">Make host</button><button data-remove="${member.id}" type="button">Remove</button></div>` : '';
+      return `<div class="member"><div class="member-main"><span class="member-avatar">${esc(initials(member.display_name))}</span><div class="member-text"><strong>${esc(member.display_name)}${member.role === 'Host' ? ' · Host' : ''}</strong><small>${member.connected ? 'Online' : 'Offline'} · ${esc(locationLabel)}</small></div></div>${actions}</div>`;
+    }).join('') || '<p class="fine-print">No riders have joined yet.</p>';
+    document.querySelectorAll('[data-permission]').forEach((button) => button.addEventListener('click', async () => {
+      try { await api(`/api/rides/${ride.id}/music/permissions/${button.dataset.permission}`, request('POST', { allowed: button.dataset.allowed === 'true' })); ride = await api(`/api/rides/${ride.id}`); renderRide(); }
+      catch (error) { setNotice(error.message); }
+    }));
+    document.querySelectorAll('[data-remove]').forEach((button) => button.addEventListener('click', async () => {
+      try { await api(`/api/rides/${ride.id}/participants/${button.dataset.remove}`, { method: 'DELETE' }); ride = await api(`/api/rides/${ride.id}`); renderRide(); }
+      catch (error) { setNotice(error.message); }
+    }));
+    document.querySelectorAll('[data-transfer]').forEach((button) => button.addEventListener('click', async () => {
+      if (!confirm('Transfer host controls to this rider?')) return;
+      try { await api(`/api/rides/${ride.id}/host`, request('POST', { participant_id: button.dataset.transfer })); ride = await api(`/api/rides/${ride.id}`); renderRide(); }
+      catch (error) { setNotice(error.message); }
+    }));
+    $('shareLocation').checked = !!members.find((member) => member.id === guest.guest_id)?.location_sharing;
+  }
+
+  $('shareInvite').addEventListener('click', async () => {
+    if (!ride) return;
+    const link = new URL(location.href);
+    link.search = '';
+    link.searchParams.set('invite', ride.invite_code);
+    const data = { title: `Join ${ride.name} on RideVoice`, text: `Ride with ${guest.display_name}. Use code ${ride.invite_code}.`, url: link.href };
+    try {
+      if (navigator.share) await navigator.share(data);
+      else { await navigator.clipboard.writeText(`${data.text}\n${data.url}`); setNotice('Invite link copied.', true); }
+    } catch (error) { if (error.name !== 'AbortError') setNotice('Could not share the invite. Copy the code shown above.'); }
+  });
+  $('shareLocation').addEventListener('change', async () => {
+    if (!ride) return;
+    const enabled = $('shareLocation').checked;
+    try {
+      await api(`/api/rides/${ride.id}/location`, request('POST', { enabled, fix: null }));
+      if (!enabled) { stopLocation(); ride = await api(`/api/rides/${ride.id}`); renderRide(); return; }
+      if (!navigator.geolocation) throw new Error('Location is not supported by this browser.');
+      locationWatch = navigator.geolocation.watchPosition(async (position) => {
+        if (!ride || !$('shareLocation').checked) return;
+        try {
+          await api(`/api/rides/${ride.id}/location`, request('POST', { enabled: true, fix: { latitude: position.coords.latitude, longitude: position.coords.longitude, accuracy_meters: position.coords.accuracy, recorded_at: new Date(position.timestamp).toISOString() } }));
+        } catch (error) { setNotice(`Location update paused: ${error.message}`); }
+      }, (error) => { $('shareLocation').checked = false; setNotice(`Location unavailable: ${error.message}`); }, { enableHighAccuracy: false, maximumAge: 10_000, timeout: 20_000 });
+    } catch (error) { $('shareLocation').checked = false; setNotice(error.message); }
+  });
+
+  $('musicEnabledActive').addEventListener('change', () => { $('musicStatus').textContent = $('musicEnabledActive').checked ? 'ON · UNSAVED' : 'OFF · UNSAVED'; });
+  $('allowAllActive').addEventListener('change', () => { $('musicStatus').textContent = 'CHANGES UNSAVED'; });
+  $('saveMusic').addEventListener('click', async () => {
+    try {
+      await api(`/api/rides/${ride.id}/music/settings`, request('POST', { enabled: $('musicEnabledActive').checked, allow_all: $('allowAllActive').checked }));
+      ride = await api(`/api/rides/${ride.id}`); renderRide(); setNotice('Music access saved.', true);
+    } catch (error) { setNotice(error.message); }
+  });
+  document.querySelectorAll('#musicControls [data-command]').forEach((button) => button.addEventListener('click', async () => {
+    try { await api(`/api/rides/${ride.id}/music/command`, request('POST', { command_id: crypto.randomUUID(), command: button.dataset.command })); setNotice('Command sent to the host. Playback needs a supported host-device adapter.', true); }
+    catch (error) { $('musicError').textContent = error.message; }
+  }));
+  $('queueForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    try {
+      await api(`/api/rides/${ride.id}/music/queue`, request('POST', { provider: 'host_provider', track: { provider_id: $('trackId').value.trim(), title: $('trackTitle').value.trim(), artist: $('trackArtist').value.trim(), album: null, artwork_url: null } }));
+      event.currentTarget.reset(); await refreshMusic(); setNotice('Track request added to the shared queue.', true);
+    } catch (error) { $('musicError').textContent = error.message; }
+  });
+  async function refreshMusic() {
+    if (!ride) return;
+    try {
+      const queue = await api(`/api/rides/${ride.id}/music/queue`);
+      $('queueList').innerHTML = queue.entries.length ? queue.entries.map((entry) => `<div class="member"><div class="member-text"><strong>${esc(entry.track.title)}</strong><small>${esc(entry.track.artist)} · requested by ${esc(entry.requester_name)} · ${entry.votes} votes</small></div><button class="text-button" data-vote="${entry.id}" type="button">Vote ↑</button></div>`).join('') : '<p class="fine-print">Queue is empty. Add a track request above.</p>';
+      document.querySelectorAll('[data-vote]').forEach((button) => button.addEventListener('click', async () => {
+        try { await api(`/api/rides/${ride.id}/music/vote`, request('POST', { entry_id: button.dataset.vote })); await refreshMusic(); }
+        catch (error) { $('musicError').textContent = error.message; }
+      }));
+      try {
+        const playback = await api(`/api/rides/${ride.id}/music/playback`);
+        $('playbackCard').innerHTML = `<span class="record-art" aria-hidden="true">♪</span><div><strong>${esc(playback.current_track?.title || 'No track title')}</strong><small>${esc(playback.current_track?.artist || playback.provider)} · ${esc(playback.state)}</small></div>`;
+      } catch { $('playbackCard').innerHTML = '<span class="record-art" aria-hidden="true">♪</span><div><strong>No playback reported</strong><small>The host adapter has not reported a track.</small></div>'; }
+    } catch (error) { $('queueList').innerHTML = `<p class="inline-error">${esc(error.message)}</p>`; }
+  }
+  $('refreshQueue').addEventListener('click', refreshMusic);
+
+  async function loadPublicRides() {
+    $('publicRides').innerHTML = '<div class="empty-card"><strong>Finding public rides…</strong><p>Only rides their host chose to list appear here.</p></div>';
+    try {
+      const rides = await api('/api/rides/public');
+      $('publicRides').innerHTML = rides.length ? rides.map((item) => `<article class="public-ride"><div class="public-ride-top"><strong>${esc(item.name)}</strong><span class="section-index">${item.participants}/${item.capacity}</span></div><p>${esc(item.description || 'No ride description yet.')}</p><small>Hosted by ${esc(item.host_name)} · ${item.available_slots} spots open</small><button class="button button-light" type="button" data-public-join="${item.id}" ${item.available_slots < 1 ? 'disabled' : ''}>${item.available_slots < 1 ? 'Full' : 'Join ride'}</button></article>`).join('') : '<div class="empty-card"><strong>No public rides yet</strong><p>When a host lists a ride, it will appear here. Private invites remain code-only.</p></div>';
+      document.querySelectorAll('[data-public-join]').forEach((button) => button.addEventListener('click', async () => {
+        button.disabled = true; button.textContent = 'Joining…';
+        try { ride = await api(`/api/rides/${button.dataset.publicJoin}/participants`, request('POST')); enterRide(); }
+        catch (error) { button.disabled = false; button.textContent = 'Join ride'; setNotice(error.message); }
+      }));
+    } catch (error) { $('publicRides').innerHTML = `<div class="empty-card"><strong>Explore is offline</strong><p>${esc(error.message)}</p></div>`; }
+  }
+  $('profileForm').addEventListener('submit', async (event) => {
+    event.preventDefault(); $('profileError').textContent = '';
+    try {
+      const result = await api('/api/guest/profile', request('POST', { display_name: $('profileNameInput').value.trim() }));
+      guest.display_name = result.display_name; localStorage.setItem('rideGuest', JSON.stringify(guest)); showApp(); setNotice('Display name saved.', true);
+    } catch (error) { $('profileError').textContent = error.message; }
+  });
+  $('revokeSession').addEventListener('click', async () => {
+    try { await api('/api/guest/session', { method: 'DELETE' }); }
+    catch (error) { setNotice(`Could not revoke the server session: ${error.message}`); return; }
+    stopLocation(); clearInterval(refreshTimer); localStorage.removeItem('rideGuest'); guest = null; ride = null; showApp(); setNotice('Guest session ended on this device.', true);
+  });
+
+  async function init() {
+    try { await api('/health', { headers: {} }); setNotice('RideVoice service connected.', true); }
+    catch (error) { setNotice(error.message); }
+    showApp();
+    const invite = new URLSearchParams(location.search).get('invite');
+    if (guest && invite) $('inviteCode').value = invite.match(/.{1,4}/g)?.join('-') || invite;
+    if (guest) {
+      const rideId = new URLSearchParams(location.search).get('ride') || localStorage.getItem('rideId');
+      if (rideId) {
+        try { ride = await api(`/api/rides/${rideId}`); renderRide(); navigate('active'); startPolling(); }
+        catch (error) { localStorage.removeItem('rideId'); setNotice(`Could not restore ride: ${error.message}`); }
+      }
+    } else {
+      $('guestName').focus({ preventScroll: true });
+    }
+  }
   init();
 })();

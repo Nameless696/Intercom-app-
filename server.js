@@ -4,7 +4,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const rooms = new Map();
-const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'] };
+const files = { '/': ['index.html', 'text/html'], '/index.html': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'], '/voice.html': ['voice.html', 'text/html'], '/voice.js': ['voice.js', 'text/javascript'] };
 function reply(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
@@ -29,7 +29,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (req.method === 'GET' && files[url.pathname]) {
     const [file, type] = files[url.pathname];
-    res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8` });
+    res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Cache-Control': 'no-cache' });
     fs.createReadStream(path.join(__dirname, 'public', file)).pipe(res);
     return;
   }
@@ -61,7 +61,3 @@ const server = http.createServer(async (req, res) => {
   reply(res, 404, { error: 'Not found' });
 });
 server.listen(process.env.PORT || 3000, '0.0.0.0', () => console.log(`Ride voice prototype listening on port ${process.env.PORT || 3000}`));
-
-// Serve both the group ride app and the existing helmet voice experience.
-files['/voice.html'] = ['voice.html', 'text/html'];
-files['/voice.js'] = ['voice.js', 'text/javascript'];

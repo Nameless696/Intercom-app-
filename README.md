@@ -1,47 +1,86 @@
-# Ride Voice
+# RideVoice
 
-For the experimental native offline Bluetooth version, see [native/README.md](native/README.md). The browser prototype below remains available for online testing.
+RideVoice is an open-source project for motorcycle crews. The web app is moving toward account-free group rides, while the existing browser voice prototype and native Bluetooth voice prototypes remain available.
 
-## Rust workspace
+> **Development status:** the guest session and ride API require PostgreSQL. The browser can load without the API, but creating or joining a group ride needs the Rust service and database running. The web map provider, QR scanner, and host music playback adapters are not yet integrated.
 
-The incremental Rust workspace lives at the repository root. `ride-domain` contains shared capacity, location, range, and music queue rules. `ride-server` exposes an initial ride API, per-ride WebSocket events, and `GET /health`. The Node browser prototype remains active while the Rust service is built out.
+## What works today
 
-The Rust Axum service uses PostgreSQL and SQLx migrations for account and ride data. Copy `.env.example` to `.env`, set a private PostgreSQL connection string and a random JWT secret of at least 32 bytes, then run with those environment variables loaded. The service applies pending migrations at startup.
+- Guest session with a locally stored display name; no email or password flow.
+- Rust API sessions that expire after 30 days and can be revoked.
+- Ride creation with capacity from 2 to 50, an optional public listing, music settings, and a 16-character invitation code that expires after seven days.
+- Joining by invitation code or public ride listing; invite links open with the code prefilled.
+- Server-checked membership, host controls, participant removal, host transfer, and database capacity enforcement.
+- Opt-in GPS updates with straight-line range estimates and freshness information.
+- Shared music queue and permission records. Playback commands require a host-device adapter, which is not included yet.
+- Existing two-phone browser WebRTC voice flow at `/voice.html` and experimental Android/iOS offline BLE voice prototypes.
 
-The Rust API is a development foundation, not production-ready. It currently has password registration/login, bearer-token authorization, transactional ride capacity, member leave/removal, location consent and updates, and per-ride WebSocket events. Rate limiting, token refresh/revocation, durable cross-instance event delivery, a full OpenAPI document, live map UI, music endpoints/provider adapters, and native client integration still need implementation and end-to-end tests against PostgreSQL.
+The UI never invents map positions or public ride data. Public listings include ride details and participant counts only, never live coordinates.
 
-The music API now stores a shared queue, votes, permissions, command IDs, and host playback reports. Playback commands are sent to the ride WebSocket for the host device to handle. There is no Spotify, Apple Music, or YouTube Music adapter in this build, so a command is only accepted and delivered to a connected host client. The API does not claim the host's music app actually changed state. Provider controls must be implemented through each provider's supported SDK and authorization flow.
+## Screenshots
 
-Initial Rust endpoints use bearer tokens returned from `POST /api/auth/register` and `POST /api/auth/login`. Ride routes are `POST /api/rides`, `GET /api/rides/{ride_id}`, `POST /api/rides/{ride_id}/participants`, `POST /api/rides/{ride_id}/leave`, `DELETE /api/rides/{ride_id}/participants/{participant_id}`, and `POST /api/rides/{ride_id}/end`. Location consent/update uses `POST /api/rides/{ride_id}/location`. Music routes are `POST /api/rides/{ride_id}/music/settings`, `POST /api/rides/{ride_id}/music/permissions/{participant_id}`, `GET/POST /api/rides/{ride_id}/music/queue`, `DELETE /api/rides/{ride_id}/music/queue/{entry_id}`, `POST /api/rides/{ride_id}/music/vote`, `POST /api/rides/{ride_id}/music/command`, and `GET/POST /api/rides/{ride_id}/music/playback`. WebSocket events are at `/api/rides/{ride_id}/events` and require the bearer token in the upgrade request's Authorization header.
+Screenshots will be added after the guest flow and active ride screens have been verified against a running database. No mock screenshots are presented as working product behavior.
 
-To format and test the Rust workspace, run `cargo fmt --all` and `cargo test --workspace`. On Windows, Rust's MSVC target also needs the Microsoft C++ build tools.
+## Architecture
 
-A browser prototype for rider-to-passenger voice chat. Each person uses a phone. The rider can pair a Bluetooth helmet headset directly with their phone. The passenger can use a headset with a microphone or the phone's audio.
+- **Web:** responsive HTML, CSS, and JavaScript served by the small Node service. This keeps the existing browser voice signaling intact while the group screens use the Rust API.
+- **API:** Rust workspace using Axum, Tokio, Serde, SQLx, and PostgreSQL. Ride rules live in `ride-domain`; database and HTTP handling live in `ride-server`.
+- **Identity:** the API creates a random guest ID and signed session token. Sessions are stored server-side for expiry and revocation; the browser stores the token on the device and never puts it in a URL.
+- **Database:** SQLx migrations create guest sessions, rides, participants, locations, music records, and invitation-code throttling.
+- **Mobile:** Android/Kotlin and iOS/Swift contain standalone BLE voice prototypes. They are not yet group ride clients and do not use the Rust API.
 
-## Run locally
+## Requirements
 
-Install Node.js 20 or later, then run `npm start` in this folder. Open http://localhost:3000 on the computer. Allow microphone access and create a ride. A second browser tab can join using the six-character code. Use headphones to avoid feedback.
+- Node.js 20 or later.
+- Rust 1.86 or later and the platform's Rust linker/build tools.
+- PostgreSQL 15 or later, or Docker Compose for a local database and services.
+- On Windows, the Rust MSVC target needs Microsoft C++ Build Tools.
 
-## Test with phones
+## Run with Docker Compose
 
-Both phones must open the same server URL. Mobile browsers require a trusted HTTPS origin for microphone access. Plain HTTP on a computer's LAN address will not work for microphone access. Deploy the Node application to an HTTPS hosting service to try it on phones. The prototype's voice connection uses local network candidates only, so keep both phones on the same local Wi-Fi network. Some networks may prevent direct device-to-device audio.
+Copy `.env.example` to `.env`, change the local database password (keep it URL-safe) and JWT secret, then run:
 
-Pair the helmet with the rider's phone before opening the page. Create a ride on one phone and join with the code on the other. Check two-way audio, mute and leave while stationary. Browser audio routing depends on the phone and headset. This prototype does not guarantee Bluetooth microphone selection or background operation with the screen locked.
+```sh
+docker compose up --build
+```
 
-## Scope
+Open `http://localhost:3000`. The Node web app serves the group ride UI and the existing voice prototype. The Rust API is published at `http://localhost:8080`.
 
-This first version uses a shared server for connection setup and WebRTC for voice. It is a foreground browser experiment, not a native offline mobile app. It does not implement automatic reconnection, a native audio device picker, or KTM dashboard integration. A production mobile version would need dedicated testing on Android and iPhone, including mixed pairs, Bluetooth call audio and locked-screen operation.
+`JWT_SECRET` must contain at least 32 bytes. These Compose defaults are for local development only. Use HTTPS, managed secrets, backups, and restricted origins before hosting for other people.
 
-## Shared phone testing on Render
+## Run services separately
 
-This folder includes a `render.yaml` deployment definition. Render provides a public HTTPS address for a web service.
+1. Start PostgreSQL and create a database named `ridevoice`.
+2. Set `DATABASE_URL`, `JWT_SECRET` (at least 32 bytes), and `RIDE_SERVER_ADDR=127.0.0.1:8080` in the shell running Rust.
+3. From the repository root, run `cargo run -p ride-server`.
+4. In another terminal, run `npm start`.
+5. Open `http://localhost:3000`.
 
-1. Put these project files in a Git repository you control.
-2. In Render, create a Blueprint from that repository, or create a Web Service using the Node runtime.
-3. For a Web Service, set the build command to `npm install` and the start command to `npm start`. Choose the free plan if available.
-4. After deployment, open the service's HTTPS address on both phones connected to the same Wi-Fi.
-5. Create a ride, enable the microphone, and wait for the room connection. On the second phone, enter the code and allow microphone access.
+The API applies SQLx migrations when it starts. The web client's local API default is `http://localhost:8080`; an alternate API origin can be supplied as `?api=http://host:port`.
 
-The service is public once deployed. Use it for short tests and avoid sensitive conversations. Voice is intended to travel directly between devices on the local network. Network restrictions may prevent this. Free hosting can take time to wake up after inactivity.
+## Rust checks
 
-Render documentation: https://render.com/docs/web-services
+```sh
+cargo fmt --all -- --check
+cargo test --workspace
+```
+
+The domain and token tests do not need PostgreSQL. API/database integration tests need a running database; see [local development](docs/LOCAL_DEVELOPMENT.md).
+
+## Android and iOS prototypes
+
+See [native setup and limitations](native/README.md). Android needs Android Studio, JDK 17, Android SDK 35, and a physical BLE-capable phone. iOS builds require macOS, Xcode, signing, and a physical iPhone. These prototypes are voice-only and do not yet implement guest group rides.
+
+## Project documentation
+
+- [Architecture and API](docs/ARCHITECTURE.md)
+- [Local development and Docker](docs/LOCAL_DEVELOPMENT.md)
+- [Platform status](docs/PLATFORM_STATUS.md)
+- [Dependency and attribution notes](docs/DEPENDENCIES.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security reporting](SECURITY.md)
+- [Code of conduct](CODE_OF_CONDUCT.md)
+
+## License
+
+RideVoice source code is licensed under the MIT License. See [LICENSE](LICENSE). Third-party components remain under their own licenses; see [dependency notes](docs/DEPENDENCIES.md).
