@@ -1,4 +1,13 @@
 node_modules/
+.build-tools/
+target/
 .env
 .env.*
+!.env.example
 *.log
+**/.gradle/
+**/build/
+**/local.properties
+**/DerivedData/
+**/*.xcodeproj/
+**/xcuserdata/

@@ -1,5 +1,21 @@
 # Ride Voice
 
+For the experimental native offline Bluetooth version, see [native/README.md](native/README.md). The browser prototype below remains available for online testing.
+
+## Rust workspace
+
+The incremental Rust workspace lives at the repository root. `ride-domain` contains shared capacity, location, range, and music queue rules. `ride-server` exposes an initial ride API, per-ride WebSocket events, and `GET /health`. The Node browser prototype remains active while the Rust service is built out.
+
+The Rust Axum service uses PostgreSQL and SQLx migrations for account and ride data. Copy `.env.example` to `.env`, set a private PostgreSQL connection string and a random JWT secret of at least 32 bytes, then run with those environment variables loaded. The service applies pending migrations at startup.
+
+The Rust API is a development foundation, not production-ready. It currently has password registration/login, bearer-token authorization, transactional ride capacity, member leave/removal, location consent and updates, and per-ride WebSocket events. Rate limiting, token refresh/revocation, durable cross-instance event delivery, a full OpenAPI document, live map UI, music endpoints/provider adapters, and native client integration still need implementation and end-to-end tests against PostgreSQL.
+
+The music API now stores a shared queue, votes, permissions, command IDs, and host playback reports. Playback commands are sent to the ride WebSocket for the host device to handle. There is no Spotify, Apple Music, or YouTube Music adapter in this build, so a command is only accepted and delivered to a connected host client. The API does not claim the host's music app actually changed state. Provider controls must be implemented through each provider's supported SDK and authorization flow.
+
+Initial Rust endpoints use bearer tokens returned from `POST /api/auth/register` and `POST /api/auth/login`. Ride routes are `POST /api/rides`, `GET /api/rides/{ride_id}`, `POST /api/rides/{ride_id}/participants`, `POST /api/rides/{ride_id}/leave`, `DELETE /api/rides/{ride_id}/participants/{participant_id}`, and `POST /api/rides/{ride_id}/end`. Location consent/update uses `POST /api/rides/{ride_id}/location`. Music routes are `POST /api/rides/{ride_id}/music/settings`, `POST /api/rides/{ride_id}/music/permissions/{participant_id}`, `GET/POST /api/rides/{ride_id}/music/queue`, `DELETE /api/rides/{ride_id}/music/queue/{entry_id}`, `POST /api/rides/{ride_id}/music/vote`, `POST /api/rides/{ride_id}/music/command`, and `GET/POST /api/rides/{ride_id}/music/playback`. WebSocket events are at `/api/rides/{ride_id}/events` and require the bearer token in the upgrade request's Authorization header.
+
+To format and test the Rust workspace, run `cargo fmt --all` and `cargo test --workspace`. On Windows, Rust's MSVC target also needs the Microsoft C++ build tools.
+
 A browser prototype for rider-to-passenger voice chat. Each person uses a phone. The rider can pair a Bluetooth helmet headset directly with their phone. The passenger can use a headset with a microphone or the phone's audio.
 
 ## Run locally
