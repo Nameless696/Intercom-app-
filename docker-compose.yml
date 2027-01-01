@@ -38,6 +38,8 @@ services:
       dockerfile: Dockerfile.web
     environment:
       PORT: 3000
+      SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
+      SPOTIFY_REDIRECT_URI: ${SPOTIFY_REDIRECT_URI:-http://127.0.0.1:3000/}
     ports:
       - "3000:3000"
     depends_on:

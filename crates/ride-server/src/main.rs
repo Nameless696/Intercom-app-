@@ -343,6 +343,15 @@ fn normalize_invite_code(value: &str) -> Option<String> {
         .then_some(normalized)
 }
 
+fn is_spotify_track_uri(value: &str) -> bool {
+    let track_id = value.strip_prefix("spotify:track:").or_else(|| {
+        value
+            .strip_prefix("https://open.spotify.com/track/")
+            .and_then(|rest| rest.split(['?', '/']).next())
+    });
+    track_id.is_some_and(|id| id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
 const GUEST_SESSION_SECONDS: u64 = 60 * 60 * 24 * 30;
 
 async fn create_guest_session(
@@ -889,6 +898,36 @@ async fn end_ride(
         .execute(&mut *tx)
         .await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not close participants"))?;
+    sqlx::query("DELETE FROM ride_music_queue WHERE ride_id=$1")
+        .bind(ride_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not clear music queue",
+            )
+        })?;
+    sqlx::query("DELETE FROM ride_music_state WHERE ride_id=$1")
+        .bind(ride_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not clear music state",
+            )
+        })?;
+    sqlx::query("DELETE FROM ride_music_catalog WHERE ride_id=$1")
+        .bind(ride_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not clear music catalog",
+            )
+        })?;
     tx.commit().await.map_err(|_| {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1174,21 +1213,29 @@ async fn add_queue_entry(
     {
         return Err(error(StatusCode::BAD_REQUEST, "invalid track metadata"));
     }
-    if request.provider != "local_device" {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "unsupported music provider; only host-selected local audio is available",
-        ));
-    }
-    let published: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_music_catalog WHERE ride_id=$1 AND provider_track_id=$2 AND title=$3 AND artist=$4)")
-        .bind(ride_id).bind(&track.provider_id).bind(&track.title).bind(&track.artist)
-        .fetch_one(&state.pool).await
-        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "music catalog validation failed"))?;
-    if !published {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "track is not in the host's local catalog",
-        ));
+    match request.provider.as_str() {
+        "local_device" => {
+            let published: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_music_catalog WHERE ride_id=$1 AND provider_track_id=$2 AND title=$3 AND artist=$4)")
+                .bind(ride_id).bind(&track.provider_id).bind(&track.title).bind(&track.artist)
+                .fetch_one(&state.pool).await
+                .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "music catalog validation failed"))?;
+            if !published {
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    "track is not in the host's local catalog",
+                ));
+            }
+        }
+        "spotify" if !is_spotify_track_uri(&track.provider_id) => {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "Spotify tracks must use a valid Spotify track link or URI",
+            ));
+        }
+        "spotify" => {}
+        _ => {
+            return Err(error(StatusCode::BAD_REQUEST, "unsupported music provider"));
+        }
     }
     let id: Uuid = sqlx::query_scalar("INSERT INTO ride_music_queue (ride_id,provider,provider_track_id,title,artist,album,artwork_url,requested_by,position) SELECT $1,$2,$3,$4,$5,$6,$7,$8,COALESCE((SELECT max(position)+1 FROM ride_music_queue WHERE ride_id=$1),1) RETURNING id")
         .bind(ride_id).bind(request.provider).bind(track.provider_id).bind(track.title).bind(track.artist)
@@ -1257,7 +1304,7 @@ async fn remove_queue_entry(
         ));
     }
     let result =
-        sqlx::query("DELETE FROM ride_music_queue WHERE id=$1 AND ride_id=$2 AND requested_by=$3")
+        sqlx::query("DELETE FROM ride_music_queue WHERE id=$1 AND ride_id=$2 AND (requested_by=$3 OR EXISTS (SELECT 1 FROM rides WHERE id=$2 AND host_id=$3))")
             .bind(entry_id)
             .bind(ride_id)
             .bind(claims.sub)
@@ -1616,6 +1663,20 @@ mod tests {
             Some(code)
         );
         assert_eq!(normalize_invite_code("too-short"), None);
+    }
+
+    #[test]
+    fn spotify_track_links_and_uris_are_validated() {
+        assert!(is_spotify_track_uri("spotify:track:4iV5W9uYEdYUVa79Axb7Rh"));
+        assert!(is_spotify_track_uri(
+            "https://open.spotify.com/track/4iV5W9uYEdYUVa79Axb7Rh?si=test"
+        ));
+        assert!(!is_spotify_track_uri(
+            "spotify:album:4iV5W9uYEdYUVa79Axb7Rh"
+        ));
+        assert!(!is_spotify_track_uri(
+            "https://example.com/track/4iV5W9uYEdYUVa79Axb7Rh"
+        ));
     }
 
     #[test]

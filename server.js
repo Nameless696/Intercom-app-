@@ -27,6 +27,16 @@ function remove(room, id) {
 }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
+  if (req.method === 'GET' && url.pathname === '/config.js') {
+    const config = {
+      spotifyClientId: process.env.SPOTIFY_CLIENT_ID || '',
+      spotifyRedirectUri: process.env.SPOTIFY_REDIRECT_URI || 'http://127.0.0.1:3000/',
+    };
+    const source = `window.RIDEVOICE_CONFIG = ${JSON.stringify(config).replace(/</g, '\\u003c')};`;
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(source);
+    return;
+  }
   if (req.method === 'GET' && files[url.pathname]) {
     const [file, type] = files[url.pathname];
     res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Cache-Control': 'no-cache' });

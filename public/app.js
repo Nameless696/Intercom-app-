@@ -17,6 +17,10 @@
   const localAudioFiles = new Map();
   let localTrackHistory = [];
   let currentLocalTrackId = null;
+  let spotifyAuth = null;
+  let spotifyPoller = null;
+  let hostCommandChain = Promise.resolve();
+  const spotifyConfig = window.RIDEVOICE_CONFIG || {};
 
   function readGuest() {
     try { return JSON.parse(localStorage.getItem('rideGuest') || 'null'); }
@@ -40,6 +44,99 @@
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
   const initials = (name) => (name || 'R').trim().split(/\s+/).slice(0, 2).map((part) => part[0] || '').join('').toUpperCase() || 'R';
   function setNotice(text, ok = false) { $('serviceNotice').textContent = text; $('serviceNotice').classList.toggle('ok', ok); }
+  const base64Url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  function randomOAuthValue() { const bytes = crypto.getRandomValues(new Uint8Array(48)); return base64Url(bytes); }
+  async function beginSpotifyConnect() {
+    const clientId = spotifyConfig.spotifyClientId;
+    const redirectUri = spotifyConfig.spotifyRedirectUri || `${location.origin}/`;
+    if (!clientId || clientId.startsWith('replace-with-')) throw new Error('Spotify is not configured yet. The app owner must add a Spotify Developer Client ID.');
+    if (location.origin !== new URL(redirectUri).origin) throw new Error(`Open RideVoice at ${new URL(redirectUri).origin} first so the guest session stays on the same device.`);
+    const verifier = randomOAuthValue();
+    const challenge = base64Url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+    const state = randomOAuthValue();
+    sessionStorage.setItem('rideSpotifyVerifier', verifier);
+    sessionStorage.setItem('rideSpotifyState', state);
+    const authUrl = new URL('https://accounts.spotify.com/authorize');
+    authUrl.search = new URLSearchParams({ client_id: clientId, response_type: 'code', redirect_uri: redirectUri, code_challenge_method: 'S256', code_challenge: challenge, state, scope: 'user-read-playback-state user-read-currently-playing user-modify-playback-state' }).toString();
+    location.assign(authUrl);
+  }
+  async function finishSpotifyCallback() {
+    const params = new URLSearchParams(location.search);
+    const code = params.get('code');
+    const state = params.get('state');
+    const callbackError = params.get('error');
+    if (!code && !callbackError) return;
+    const verifier = sessionStorage.getItem('rideSpotifyVerifier');
+    const expectedState = sessionStorage.getItem('rideSpotifyState');
+    sessionStorage.removeItem('rideSpotifyVerifier');
+    sessionStorage.removeItem('rideSpotifyState');
+    params.delete('code'); params.delete('state'); params.delete('error');
+    const remainingQuery = params.toString();
+    history.replaceState(null, '', `${location.pathname}${remainingQuery ? `?${remainingQuery}` : ''}${location.hash}`);
+    if (callbackError) throw new Error(`Spotify authorization was not completed: ${callbackError}`);
+    if (!code || !verifier || !state || state !== expectedState) throw new Error('Spotify sign-in expired or its security check failed. Try Connect Spotify again.');
+    const body = new URLSearchParams({ client_id: spotifyConfig.spotifyClientId, grant_type: 'authorization_code', code, redirect_uri: spotifyConfig.spotifyRedirectUri || `${location.origin}/`, code_verifier: verifier });
+    const response = await fetch('https://accounts.spotify.com/api/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.access_token) throw new Error(data.error_description || data.error || 'Spotify could not authorize this app. Check its Client ID and redirect URI.');
+    spotifyAuth = { accessToken: data.access_token, refreshToken: data.refresh_token, expiresAt: Date.now() + data.expires_in * 1000 };
+  }
+  async function spotifyToken() {
+    if (!spotifyAuth) throw new Error('Connect the host Spotify account first.');
+    if (spotifyAuth.expiresAt - Date.now() > 60_000) return spotifyAuth.accessToken;
+    if (!spotifyAuth.refreshToken) throw new Error('Spotify sign-in expired. Connect Spotify again.');
+    const response = await fetch('https://accounts.spotify.com/api/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: spotifyConfig.spotifyClientId, grant_type: 'refresh_token', refresh_token: spotifyAuth.refreshToken }) });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.access_token) { spotifyAuth = null; throw new Error(data.error_description || 'Spotify sign-in expired. Connect Spotify again.'); }
+    spotifyAuth = { accessToken: data.access_token, refreshToken: data.refresh_token || spotifyAuth.refreshToken, expiresAt: Date.now() + data.expires_in * 1000 };
+    return spotifyAuth.accessToken;
+  }
+  async function spotifyRequest(path, method = 'GET', payload) {
+    const token = await spotifyToken();
+    const response = await fetch(`https://api.spotify.com/v1${path}`, { method, headers: { Authorization: `Bearer ${token}`, ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }) }, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) });
+    if (response.status === 204) return null;
+    if (!response.ok) {
+      let details = '';
+      try { details = (await response.json()).error?.message || ''; } catch {}
+      throw new Error(details || `Spotify rejected the request (${response.status}). Check Premium, the active device, and granted permissions.`);
+    }
+    return response.json();
+  }
+  async function reportSpotifyPlayback() {
+    if (!spotifyAuth || !ride || ride.host_id !== guest?.guest_id) return;
+    try {
+      const playback = await spotifyRequest('/me/player');
+      if (!playback?.item) {
+        $('spotifyStatus').textContent = 'Connected. Open Spotify on the host phone and start playback.';
+        return;
+      }
+      const item = playback.item;
+      const track = { provider_id: item.uri, title: item.name, artist: (item.artists || []).map((artist) => artist.name).join(', ') || 'Spotify', album: item.album?.name || null, artwork_url: item.album?.images?.[0]?.url || null };
+      $('spotifyStatus').textContent = `Connected · ${playback.device?.name || 'Spotify device'}`;
+      if (!ride.music_enabled) return;
+      await api(`/api/rides/${ride.id}/music/playback`, request('POST', { provider: 'spotify', state: playback.is_playing ? 'Playing' : 'Paused', current_track: track, position_ms: playback.progress_ms || 0 }));
+    } catch (error) { $('spotifyStatus').textContent = error.message; }
+  }
+  function showSpotifyConnected() {
+    $('disconnectSpotify').hidden = !spotifyAuth;
+    $('connectSpotify').textContent = spotifyAuth ? 'Spotify connected' : 'Connect Spotify';
+    $('connectSpotify').disabled = !!spotifyAuth;
+  }
+  function normalizeSpotifyUri(input) {
+    const value = input.trim();
+    const uriMatch = value.match(/^spotify:track:([A-Za-z0-9]{22})$/);
+    if (uriMatch) return `spotify:track:${uriMatch[1]}`;
+    try {
+      const url = new URL(value);
+      const match = url.hostname === 'open.spotify.com' && url.pathname.match(/^\/track\/([A-Za-z0-9]{22})\/?$/);
+      if (match) return `spotify:track:${match[1]}`;
+    } catch {}
+    throw new Error('Paste a Spotify song Share link or a spotify:track URI.');
+  }
+  function spotifyTrackUrl(uri) {
+    const match = String(uri || '').match(/^spotify:(track|episode):([A-Za-z0-9]{22})$/);
+    return match ? `https://open.spotify.com/${match[1]}/${match[2]}` : null;
+  }
   function showApp() {
     const hasGuest = !!guest?.session_token;
     $('guestGate').hidden = hasGuest;
@@ -231,8 +328,10 @@
         if (!ride || ride.id !== endpoint.pathname.split('/')[3]) return;
         try {
           const event = JSON.parse(message.data);
-          if (event.type === 'music_command' && ride.host_id === guest.guest_id) await handleLocalMusicCommand(event.data.command);
-        } catch (error) { if (error instanceof SyntaxError) setNotice('Received an unreadable ride update.'); }
+          if (event.type === 'music_command' && ride.host_id === guest.guest_id) {
+            await dispatchHostMusicCommand(event.data.command);
+          }
+        } catch (error) { if (error instanceof SyntaxError) setNotice('Received an unreadable ride update.'); else $('musicError').textContent = error.message; }
         try {
           ride = await api(`/api/rides/${ride.id}`);
           renderRide();
@@ -378,9 +477,11 @@
   });
   document.querySelectorAll('#musicControls [data-command]').forEach((button) => button.addEventListener('click', async () => {
     try {
-      if (ride.host_id === guest.guest_id) await handleLocalMusicCommand(button.dataset.command);
+      if (ride.host_id === guest.guest_id) {
+        await dispatchHostMusicCommand(button.dataset.command);
+      }
       else await api(`/api/rides/${ride.id}/music/command`, request('POST', { command_id: crypto.randomUUID(), command: button.dataset.command }));
-      setNotice(ride.host_id === guest.guest_id ? 'Local playback command applied.' : 'Command sent to the host device.', true);
+      setNotice(ride.host_id === guest.guest_id ? (spotifyAuth ? 'Spotify command applied.' : 'Local playback command applied.') : 'Command sent to the host device.', true);
     }
     catch (error) { $('musicError').textContent = error.message; }
   }));
@@ -410,6 +511,27 @@
   $('hostAudio').addEventListener('ended', () => { void handleLocalMusicCommand('Next').catch((error) => { $('musicError').textContent = error.message; }); });
   $('hostAudio').addEventListener('play', () => { void reportLocalPlayback('Playing'); });
   $('hostAudio').addEventListener('pause', () => { if ($('hostAudio').src) void reportLocalPlayback('Paused'); });
+  $('connectSpotify').addEventListener('click', async () => {
+    try { await beginSpotifyConnect(); }
+    catch (error) { $('spotifyStatus').textContent = error.message; }
+  });
+  $('disconnectSpotify').addEventListener('click', () => {
+    spotifyAuth = null;
+    clearInterval(spotifyPoller);
+    spotifyPoller = null;
+    showSpotifyConnected();
+    $('spotifyStatus').textContent = 'Disconnected. Local audio playback is still available.';
+  });
+  $('spotifyQueueForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    try {
+      const uri = normalizeSpotifyUri($('spotifyTrackUri').value);
+      const title = $('spotifyTrackTitle').value.trim();
+      const artist = $('spotifyTrackArtist').value.trim();
+      await api(`/api/rides/${ride.id}/music/queue`, request('POST', { provider: 'spotify', track: { provider_id: uri, title, artist, album: null, artwork_url: null } }));
+      event.currentTarget.reset(); await refreshMusic(); setNotice('Spotify track added to the shared ride queue.', true);
+    } catch (error) { $('musicError').textContent = error.message; }
+  });
   async function playLocalTrack(trackId) {
     const local = localAudioFiles.get(trackId);
     if (!local) throw new Error('This file is not loaded on the host device. The host must select it again after reconnecting.');
@@ -441,6 +563,26 @@
     await api(`/api/rides/${ride.id}/music/queue/${next.id}`, { method: 'DELETE' });
     await refreshMusic();
   }
+  async function handleSpotifyMusicCommand(command) {
+    if (!spotifyAuth) throw new Error('The host needs to connect Spotify first.');
+    if (command === 'Pause') await spotifyRequest('/me/player/pause', 'PUT');
+    else if (command === 'Play') await spotifyRequest('/me/player/play', 'PUT');
+    else if (command === 'Previous') await spotifyRequest('/me/player/previous', 'POST');
+    else if (command === 'Next') {
+      const queue = await api(`/api/rides/${ride.id}/music/queue`);
+      const queuedTrack = queue.entries.find((entry) => entry.provider === 'spotify' || entry.track.provider_id.startsWith('spotify:track:'));
+      if (queuedTrack) {
+        await spotifyRequest('/me/player/play', 'PUT', { uris: [queuedTrack.track.provider_id] });
+        await api(`/api/rides/${ride.id}/music/queue/${queuedTrack.id}`, { method: 'DELETE' });
+      } else await spotifyRequest('/me/player/next', 'POST');
+    } else throw new Error('Spotify does not support this playback command.');
+    await reportSpotifyPlayback();
+  }
+  function dispatchHostMusicCommand(command) {
+    const action = hostCommandChain.then(() => spotifyAuth ? handleSpotifyMusicCommand(command) : handleLocalMusicCommand(command));
+    hostCommandChain = action.catch(() => {});
+    return action;
+  }
   async function refreshMusic() {
     if (!ride) return;
     try {
@@ -452,14 +594,18 @@
         try { await api(`/api/rides/${ride.id}/music/queue`, request('POST', { provider: 'local_device', track })); await refreshMusic(); setNotice('Added to the shared queue.', true); }
         catch (error) { $('musicError').textContent = error.message; }
       }));
-      $('queueList').innerHTML = queue.entries.length ? queue.entries.map((entry) => `<div class="member"><div class="member-text"><strong>${esc(entry.track.title)}</strong><small>${esc(entry.track.artist)} · requested by ${esc(entry.requester_name)} · ${entry.votes} votes</small></div><button class="text-button" data-vote="${entry.id}" type="button">Vote ↑</button></div>`).join('') : '<p class="fine-print">Queue is empty. Add a track from the host catalog.</p>';
+      $('queueList').innerHTML = queue.entries.length ? queue.entries.map((entry) => { const spotifyUrl = spotifyTrackUrl(entry.track.provider_id); return `<div class="member"><div class="member-text"><strong>${esc(entry.track.title)}</strong><small>${esc(entry.track.artist)} · requested by ${esc(entry.requester_name)} · ${entry.votes} votes</small>${spotifyUrl ? `<a class="spotify-track-link" href="${esc(spotifyUrl)}" target="_blank" rel="noreferrer">Spotify ↗</a>` : ''}</div><button class="text-button" data-vote="${entry.id}" type="button">Vote ↑</button></div>`; }).join('') : '<p class="fine-print">Queue is empty. Add a track from the host catalog.</p>';
       document.querySelectorAll('[data-vote]').forEach((button) => button.addEventListener('click', async () => {
         try { await api(`/api/rides/${ride.id}/music/vote`, request('POST', { entry_id: button.dataset.vote })); await refreshMusic(); }
         catch (error) { $('musicError').textContent = error.message; }
       }));
       try {
         const playback = await api(`/api/rides/${ride.id}/music/playback`);
-        $('playbackCard').innerHTML = `<span class="record-art" aria-hidden="true">♪</span><div><strong>${esc(playback.current_track?.title || 'No track title')}</strong><small>${esc(playback.current_track?.artist || playback.provider)} · ${esc(playback.state)}</small></div>`;
+        const art = playback.current_track?.artwork_url;
+        const spotifyUrl = playback.provider === 'spotify' ? spotifyTrackUrl(playback.current_track?.provider_id) : null;
+        const image = art && spotifyUrl && /^https:\/\//i.test(art) ? `<a class="record-art-link" href="${esc(spotifyUrl)}" target="_blank" rel="noreferrer" aria-label="Open this track in Spotify"><img class="record-art record-art-image" src="${esc(art)}" alt=""></a>` : '<span class="record-art" aria-hidden="true">♪</span>';
+        const spotifyAttribution = spotifyUrl ? `<a class="spotify-track-link" href="${esc(spotifyUrl)}" target="_blank" rel="noreferrer">Open in Spotify ↗</a>` : '';
+        $('playbackCard').innerHTML = `${image}<div><strong>${esc(playback.current_track?.title || 'No track title')}</strong><small>${esc(playback.current_track?.artist || playback.provider)} · ${esc(playback.state)}</small>${spotifyAttribution}</div>`;
       } catch { $('playbackCard').innerHTML = '<span class="record-art" aria-hidden="true">♪</span><div><strong>No playback reported</strong><small>The host adapter has not reported a track.</small></div>'; }
     } catch (error) { $('queueList').innerHTML = `<p class="inline-error">${esc(error.message)}</p>`; }
   }
@@ -491,6 +637,9 @@
   });
 
   async function init() {
+    try { await finishSpotifyCallback(); }
+    catch (error) { setNotice(error.message); }
+    showSpotifyConnected();
     try { await api('/health', { headers: {} }); setNotice('RideVoice service connected.', true); }
     catch (error) { setNotice(error.message); }
     showApp();
@@ -499,7 +648,7 @@
     if (guest) {
       const rideId = new URLSearchParams(location.search).get('ride') || localStorage.getItem('rideId');
       if (rideId) {
-        try { ride = await api(`/api/rides/${rideId}`); renderRide(); navigate('active'); startPolling(); }
+        try { ride = await api(`/api/rides/${rideId}`); renderRide(); navigate('active'); startPolling(); if (spotifyAuth && ride.host_id === guest.guest_id) { await reportSpotifyPlayback(); spotifyPoller = setInterval(reportSpotifyPlayback, 15_000); } }
         catch (error) { localStorage.removeItem('rideId'); setNotice(`Could not restore ride: ${error.message}`); }
       }
     } else {

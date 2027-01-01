@@ -4,7 +4,7 @@
 
 RideVoice is an open-source project for motorcycle crews. The web app is moving toward account-free group rides, while the existing browser voice prototype and native Bluetooth voice prototypes remain available.
 
-> **Development status:** the guest session and ride API require PostgreSQL. The browser can load without the API, but creating or joining a group ride needs the Rust service and database running. QR image generation and web map tiles are not yet integrated. Collaborative audio currently supports host-selected local files in the host's foreground browser only.
+> **Development status:** the guest session and ride API require PostgreSQL. The browser can load without the API, but creating or joining a group ride needs the Rust service and database running. QR image generation and web map tiles are not yet integrated. Spotify playback control requires a configured Spotify Developer Client ID, host authorization, Spotify Premium, and an active Spotify device.
 
 ## What works today
 
@@ -14,7 +14,7 @@ RideVoice is an open-source project for motorcycle crews. The web app is moving 
 - Joining by invitation code or public ride listing; invite links open with the code prefilled. QR scanning uses the browser's Barcode Detection API where it is available, with manual code entry as the fallback.
 - Server-checked membership, host controls, participant removal, host transfer, and database capacity enforcement.
 - Opt-in GPS updates with straight-line range estimates and freshness information.
-- Shared music queue, voting, permissions, and host-selected local audio. Files stay on the host device; participants control the host's browser player through the ride WebSocket. Browser autoplay and background playback limits apply. Spotify, Apple Music, and YouTube Music control are not integrated.
+- Shared music queue, voting, permissions, Spotify playback controls, and host-selected local audio. Spotify audio stays on the host device; RideVoice does not relay it to riders. Local browser playback can pause when the screen locks.
 - Existing two-phone browser WebRTC voice flow at `/voice.html` and experimental Android/iOS offline BLE voice prototypes.
 
 The UI never invents map positions or public ride data. Public listings include ride details and participant counts only, never live coordinates.
@@ -59,6 +59,12 @@ Open `http://localhost:3000`. The Node web app serves the group ride UI and the 
 5. Open `http://localhost:3000`.
 
 The API applies SQLx migrations when it starts. The web client's local API default is `http://localhost:8080`; an alternate API origin can be supplied as `?api=http://host:port`.
+
+## Spotify host playback
+
+RideVoice uses Spotify Authorization Code with PKCE in the host's browser and does not need a Spotify client secret. In the Spotify Developer Dashboard, create an app and register the exact redirect URI `http://127.0.0.1:3000/`. Set `SPOTIFY_CLIENT_ID` in `.env`, and set `SPOTIFY_REDIRECT_URI` to that same value. Recreate the web container after changing `.env`. Open the app at `http://127.0.0.1:3000` (not `localhost`) so OAuth returns to the same browser storage origin. Spotify Development Mode is for personal projects and currently limits an app to the owner plus five allowlisted users; the host Spotify account must be eligible and allowlisted. See [app setup](https://developer.spotify.com/documentation/web-api/concepts/apps), [user management](https://developer.spotify.com/documentation/web-api/concepts/user-management), and Spotify's [developer access update](https://developer.spotify.com/blog/2026-02-06-update-on-developer-access-and-platform-security).
+
+The host taps **Connect Spotify**, authorizes playback and player-state access, then opens Spotify on the host phone and starts playback. Other riders can add a Spotify song by pasting its share link and entering its title and artist. Commands go to the host's active Spotify device, which can route audio to the paired helmet. RideVoice does not stream Spotify audio to other riders. Keep the RideVoice page open for remote commands; mobile browsers may suspend it when backgrounded or locked. Spotify tokens remain in browser memory, so the host reconnects after reloading RideVoice. Production use needs HTTPS and a matching HTTPS redirect URI. Spotify's platform rules restrict commercial streaming and non-interactive broadcasting; see [Spotify authorization](https://developer.spotify.com/documentation/web-api/concepts/authorization), [playback controls](https://developer.spotify.com/documentation/web-api/tutorials/control-playback), and [Developer Policy](https://developer.spotify.com/policy).
 
 ## Rust checks
 

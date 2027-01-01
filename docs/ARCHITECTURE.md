@@ -31,7 +31,9 @@ Ride joins lock the ride row in a database transaction before checking capacity,
 
 Location sharing uses `POST /api/rides/{ride_id}/location` with explicit consent and a timestamped GPS fix. Distances are straight-line estimates. The browser currently presents rider locations and freshness but has no map-tile provider.
 
-Music queue, votes, permissions, commands, and playback reports are persisted. Commands are delivered over ride WebSockets. The host can publish metadata for up to 100 audio files selected in that browser; the audio bytes stay on the host device. Riders may queue only catalog entries. The host browser handles local play, pause, next, and previous commands. Browser autoplay rules can reject a remote play request, and screen lock/background playback is not guaranteed. Spotify, Apple Music, and YouTube Music are not integrated.
+Music queue, votes, permissions, commands, and playback reports are persisted. Commands are delivered over ride WebSockets. The host can publish metadata for up to 100 audio files selected in that browser; audio bytes stay on the host device. Riders may queue only catalog entries. The host browser handles local play, pause, next, and previous commands. Browser autoplay rules can reject a remote play request, and screen-lock/background playback is not guaranteed.
+
+Spotify uses the host browser's Authorization Code with PKCE flow. The public Client ID and exact redirect URI come from web-server environment variables; no client secret is used. Access and refresh tokens stay in host-browser memory and are not stored in PostgreSQL. The host reconnects after reloading the page. Riders add Spotify track URIs to the server queue; the authorized host browser sends official playback requests to Spotify, while the server stores metadata and playback snapshots only. Spotify audio remains on the host's active Spotify device. Spotify Premium is required for playback controls. The RideVoice page must remain active to process remote commands; native background playback/control still needs Android and iOS integration. Registration steps and Spotify policy limitations are documented in the README.
 
 ## WebSocket
 
