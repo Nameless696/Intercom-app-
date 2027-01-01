@@ -180,6 +180,11 @@ label { display: block; margin: 0 0 8px; color: #e0e4db; font-size: 13px; font-w
 .playback small { margin-top: 3px; color: var(--muted); font-size: 10px; }
 .host-music-settings { margin: 12px 0; }
 .host-music-settings .button { min-height: 40px; margin-top: 10px; font-size: 11px; }
+.local-player { display: grid; gap: 8px; margin-top: 15px; padding-top: 14px; border-top: 1px solid var(--border); }
+.local-player input[type="file"] { width: 100%; min-height: 42px; padding: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-soft); color: var(--ink); font-size: 11px; }
+.local-player .fine-print { margin: 0; }
+.local-player audio { width: 100%; height: 38px; }
+.local-player audio:not([src]) { display: none; }
 .music-controls { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 12px 0; }
 .music-controls button { min-height: 44px; border: 1px solid var(--border); border-radius: 13px; background: var(--surface-soft); color: var(--ink); font-weight: 750; }
 .music-controls button[data-command="Play"] { border-color: transparent; background: var(--accent); color: var(--accent-ink); }

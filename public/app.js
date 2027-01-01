@@ -14,6 +14,9 @@
   let reconnectTimer = null;
   let reconnectDelay = 1000;
   let busy = false;
+  const localAudioFiles = new Map();
+  let localTrackHistory = [];
+  let currentLocalTrackId = null;
 
   function readGuest() {
     try { return JSON.parse(localStorage.getItem('rideGuest') || 'null'); }
@@ -224,8 +227,12 @@
         reconnectDelay = 1000;
         setNotice('Live ride sync connected.', true);
       };
-      socket.onmessage = async () => {
+      socket.onmessage = async (message) => {
         if (!ride || ride.id !== endpoint.pathname.split('/')[3]) return;
+        try {
+          const event = JSON.parse(message.data);
+          if (event.type === 'music_command' && ride.host_id === guest.guest_id) await handleLocalMusicCommand(event.data.command);
+        } catch (error) { if (error instanceof SyntaxError) setNotice('Received an unreadable ride update.'); }
         try {
           ride = await api(`/api/rides/${ride.id}`);
           renderRide();
@@ -370,21 +377,82 @@
     } catch (error) { setNotice(error.message); }
   });
   document.querySelectorAll('#musicControls [data-command]').forEach((button) => button.addEventListener('click', async () => {
-    try { await api(`/api/rides/${ride.id}/music/command`, request('POST', { command_id: crypto.randomUUID(), command: button.dataset.command })); setNotice('Command sent to the host. Playback needs a supported host-device adapter.', true); }
+    try {
+      if (ride.host_id === guest.guest_id) await handleLocalMusicCommand(button.dataset.command);
+      else await api(`/api/rides/${ride.id}/music/command`, request('POST', { command_id: crypto.randomUUID(), command: button.dataset.command }));
+      setNotice(ride.host_id === guest.guest_id ? 'Local playback command applied.' : 'Command sent to the host device.', true);
+    }
     catch (error) { $('musicError').textContent = error.message; }
   }));
-  $('queueForm').addEventListener('submit', async (event) => {
-    event.preventDefault();
+  $('localTracks').addEventListener('change', async (event) => {
+    const selected = [...event.currentTarget.files];
+    if (!ride || ride.host_id !== guest.guest_id) return;
+    if (selected.length > 100) { $('musicError').textContent = 'Choose up to 100 audio files.'; event.currentTarget.value = ''; return; }
+    for (const [id, item] of localAudioFiles) { URL.revokeObjectURL(item.url); localAudioFiles.delete(id); }
+    const tracks = selected.map((file) => {
+      const id = crypto.randomUUID();
+      const title = file.name.replace(/\.[^.]+$/, '').slice(0, 300) || 'Local track';
+      localAudioFiles.set(id, { file, url: URL.createObjectURL(file), title, artist: 'Host device' });
+      return { provider_id: id, title, artist: 'Host device', album: null, artwork_url: null };
+    });
     try {
-      await api(`/api/rides/${ride.id}/music/queue`, request('POST', { provider: 'host_provider', track: { provider_id: $('trackId').value.trim(), title: $('trackTitle').value.trim(), artist: $('trackArtist').value.trim(), album: null, artwork_url: null } }));
-      event.currentTarget.reset(); await refreshMusic(); setNotice('Track request added to the shared queue.', true);
+      await api(`/api/rides/${ride.id}/music/local-catalog`, request('PUT', { tracks }));
+      await refreshMusic();
+      setNotice(`${tracks.length} local track${tracks.length === 1 ? '' : 's'} added to the crew catalog. Audio stays on this device.`, true);
     } catch (error) { $('musicError').textContent = error.message; }
   });
+  $('startLocalPlayback').addEventListener('click', async () => {
+    const tracks = [...localAudioFiles.entries()];
+    if (!tracks.length) { $('musicError').textContent = 'Choose local audio files first.'; return; }
+    try { await playLocalTrack(tracks[0][0]); }
+    catch (error) { $('musicError').textContent = `Browser could not start audio: ${error.message}`; }
+  });
+  $('hostAudio').addEventListener('ended', () => { void handleLocalMusicCommand('Next').catch((error) => { $('musicError').textContent = error.message; }); });
+  $('hostAudio').addEventListener('play', () => { void reportLocalPlayback('Playing'); });
+  $('hostAudio').addEventListener('pause', () => { if ($('hostAudio').src) void reportLocalPlayback('Paused'); });
+  async function playLocalTrack(trackId) {
+    const local = localAudioFiles.get(trackId);
+    if (!local) throw new Error('This file is not loaded on the host device. The host must select it again after reconnecting.');
+    const player = $('hostAudio');
+    if (currentLocalTrackId !== trackId) {
+      if (currentLocalTrackId) localTrackHistory.push(currentLocalTrackId);
+      player.src = local.url; currentLocalTrackId = trackId;
+    }
+    await player.play();
+    await reportLocalPlayback('Playing');
+  }
+  async function reportLocalPlayback(state) {
+    if (!ride || ride.host_id !== guest.guest_id || !ride.music_enabled) return;
+    const local = localAudioFiles.get(currentLocalTrackId);
+    try { await api(`/api/rides/${ride.id}/music/playback`, request('POST', { provider: 'local_device', state, current_track: local ? { provider_id: currentLocalTrackId, title: local.title, artist: local.artist, album: null, artwork_url: null } : null, position_ms: Math.round($('hostAudio').currentTime * 1000) })); }
+    catch (error) { $('musicError').textContent = `Playback status not shared: ${error.message}`; }
+  }
+  async function handleLocalMusicCommand(command) {
+    const player = $('hostAudio');
+    if (command === 'Pause') { player.pause(); return; }
+    if (command === 'Play') { if (!currentLocalTrackId) throw new Error('Host: select a local track and start playback once first.'); await player.play(); return; }
+    if (command === 'SeekTo') return;
+    const queue = await api(`/api/rides/${ride.id}/music/queue`);
+    const entries = queue.entries.filter((entry) => entry.track && localAudioFiles.has(entry.track.provider_id));
+    if (command === 'Previous' && localTrackHistory.length) { await playLocalTrack(localTrackHistory.pop()); return; }
+    const next = entries.find((entry) => entry.track.provider_id !== currentLocalTrackId) || entries[0];
+    if (!next) throw new Error('No queued track is loaded on the host device. Ask the host to select its audio files again.');
+    await playLocalTrack(next.track.provider_id);
+    await api(`/api/rides/${ride.id}/music/queue/${next.id}`, { method: 'DELETE' });
+    await refreshMusic();
+  }
   async function refreshMusic() {
     if (!ride) return;
     try {
       const queue = await api(`/api/rides/${ride.id}/music/queue`);
-      $('queueList').innerHTML = queue.entries.length ? queue.entries.map((entry) => `<div class="member"><div class="member-text"><strong>${esc(entry.track.title)}</strong><small>${esc(entry.track.artist)} · requested by ${esc(entry.requester_name)} · ${entry.votes} votes</small></div><button class="text-button" data-vote="${entry.id}" type="button">Vote ↑</button></div>`).join('') : '<p class="fine-print">Queue is empty. Add a track request above.</p>';
+      const catalog = await api(`/api/rides/${ride.id}/music/local-catalog`);
+      $('localCatalog').innerHTML = catalog.tracks.length ? catalog.tracks.map((track) => `<div class="member"><div class="member-text"><strong>${esc(track.title)}</strong><small>${esc(track.artist)} · local to host</small></div><button class="text-button" data-add-track="${esc(track.provider_id)}" type="button">Add</button></div>`).join('') : '<p class="fine-print">The host has not shared a local track catalog.</p>';
+      document.querySelectorAll('[data-add-track]').forEach((button) => button.addEventListener('click', async () => {
+        const track = catalog.tracks.find((item) => item.provider_id === button.dataset.addTrack);
+        try { await api(`/api/rides/${ride.id}/music/queue`, request('POST', { provider: 'local_device', track })); await refreshMusic(); setNotice('Added to the shared queue.', true); }
+        catch (error) { $('musicError').textContent = error.message; }
+      }));
+      $('queueList').innerHTML = queue.entries.length ? queue.entries.map((entry) => `<div class="member"><div class="member-text"><strong>${esc(entry.track.title)}</strong><small>${esc(entry.track.artist)} · requested by ${esc(entry.requester_name)} · ${entry.votes} votes</small></div><button class="text-button" data-vote="${entry.id}" type="button">Vote ↑</button></div>`).join('') : '<p class="fine-print">Queue is empty. Add a track from the host catalog.</p>';
       document.querySelectorAll('[data-vote]').forEach((button) => button.addEventListener('click', async () => {
         try { await api(`/api/rides/${ride.id}/music/vote`, request('POST', { entry_id: button.dataset.vote })); await refreshMusic(); }
         catch (error) { $('musicError').textContent = error.message; }

@@ -4,7 +4,7 @@
 
 RideVoice is an open-source project for motorcycle crews. The web app is moving toward account-free group rides, while the existing browser voice prototype and native Bluetooth voice prototypes remain available.
 
-> **Development status:** the guest session and ride API require PostgreSQL. The browser can load without the API, but creating or joining a group ride needs the Rust service and database running. QR image generation, web map tiles, and host music playback adapters are not yet integrated.
+> **Development status:** the guest session and ride API require PostgreSQL. The browser can load without the API, but creating or joining a group ride needs the Rust service and database running. QR image generation and web map tiles are not yet integrated. Collaborative audio currently supports host-selected local files in the host's foreground browser only.
 
 ## What works today
 
@@ -14,7 +14,7 @@ RideVoice is an open-source project for motorcycle crews. The web app is moving 
 - Joining by invitation code or public ride listing; invite links open with the code prefilled. QR scanning uses the browser's Barcode Detection API where it is available, with manual code entry as the fallback.
 - Server-checked membership, host controls, participant removal, host transfer, and database capacity enforcement.
 - Opt-in GPS updates with straight-line range estimates and freshness information.
-- Shared music queue and permission records. Playback commands require a host-device adapter, which is not included yet.
+- Shared music queue, voting, permissions, and host-selected local audio. Files stay on the host device; participants control the host's browser player through the ride WebSocket. Browser autoplay and background playback limits apply. Spotify, Apple Music, and YouTube Music control are not integrated.
 - Existing two-phone browser WebRTC voice flow at `/voice.html` and experimental Android/iOS offline BLE voice prototypes.
 
 The UI never invents map positions or public ride data. Public listings include ride details and participant counts only, never live coordinates.

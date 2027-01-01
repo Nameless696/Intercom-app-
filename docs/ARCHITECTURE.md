@@ -31,7 +31,7 @@ Ride joins lock the ride row in a database transaction before checking capacity,
 
 Location sharing uses `POST /api/rides/{ride_id}/location` with explicit consent and a timestamped GPS fix. Distances are straight-line estimates. The browser currently presents rider locations and freshness but has no map-tile provider.
 
-Music queue, votes, permissions, commands, and playback reports are persisted. Commands are delivered over ride WebSockets. The repository has no Spotify, Apple Music, YouTube Music, or local playback adapter, so command delivery does not mean host playback succeeded.
+Music queue, votes, permissions, commands, and playback reports are persisted. Commands are delivered over ride WebSockets. The host can publish metadata for up to 100 audio files selected in that browser; the audio bytes stay on the host device. Riders may queue only catalog entries. The host browser handles local play, pause, next, and previous commands. Browser autoplay rules can reject a remote play request, and screen lock/background playback is not guaranteed. Spotify, Apple Music, and YouTube Music are not integrated.
 
 ## WebSocket
 
@@ -39,6 +39,6 @@ Music queue, votes, permissions, commands, and playback reports are persisted. C
 
 ## Migrations
 
-SQLx applies numbered migrations on startup. Migration `0003_guest_sessions.sql` keeps existing user and ride rows, makes email/password fields optional for old records, adds guest sessions and invite codes, and defaults existing rides to private. Existing email/password credentials are not accepted by the guest-only API.
+SQLx applies numbered migrations on startup. Migration `0003_guest_sessions.sql` keeps existing user and ride rows, makes email/password fields optional for old records, adds guest sessions and invite codes, and defaults existing rides to private. Migration `0004_local_music_catalog.sql` stores metadata for host-selected local audio. Existing email/password credentials are not accepted by the guest-only API.
 
 Do not edit an applied migration. Add a new numbered migration for later schema changes.

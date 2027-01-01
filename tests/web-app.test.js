@@ -27,6 +27,16 @@ test('public discovery and native capabilities are described without fake state'
   assert.match(css, /prefers-reduced-motion/);
 });
 
+test('collaborative audio uses a host-local catalog and reports browser limits', () => {
+  assert.match(html, /id="localTracks"/);
+  assert.match(html, /id="hostAudio"/);
+  assert.match(app, /music\/local-catalog/);
+  assert.match(app, /handleLocalMusicCommand/);
+  assert.match(app, /URL\.createObjectURL/);
+  assert.match(html, /files stay on the host device/i);
+  assert.match(css, /\.local-player/);
+});
+
 test('existing helmet voice page remains served separately', () => {
   assert.match(server, /'\/voice\.html': \['voice\.html'/);
   assert.match(server, /'\/voice\.js': \['voice\.js'/);

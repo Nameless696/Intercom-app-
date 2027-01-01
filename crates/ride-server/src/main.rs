@@ -1,6 +1,6 @@
 mod auth;
 
-use std::env;
+use std::{collections::HashSet, env};
 
 use axum::{
     Json, Router,
@@ -152,6 +152,16 @@ struct MusicPermissionRequest {
 struct QueueAddRequest {
     provider: String,
     track: Track,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalCatalogRequest {
+    tracks: Vec<Track>,
+}
+
+#[derive(Debug, Serialize)]
+struct LocalCatalogResponse {
+    tracks: Vec<Track>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1012,6 +1022,133 @@ async fn set_music_permission(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn get_local_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ride_id): Path<Uuid>,
+) -> Result<Json<LocalCatalogResponse>, (StatusCode, Json<ErrorBody>)> {
+    let claims = claims_from_headers(&headers, &state).await?;
+    let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_participants WHERE ride_id=$1 AND user_id=$2 AND left_at IS NULL)")
+        .bind(ride_id).bind(claims.sub).fetch_one(&state.pool).await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "music catalog lookup failed"))?;
+    if !member {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "active ride membership required",
+        ));
+    }
+    let rows = sqlx::query_as::<_, (String, String, String)>("SELECT provider_track_id,title,artist FROM ride_music_catalog WHERE ride_id=$1 ORDER BY added_at,provider_track_id")
+        .bind(ride_id).fetch_all(&state.pool).await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "music catalog lookup failed"))?;
+    Ok(Json(LocalCatalogResponse {
+        tracks: rows
+            .into_iter()
+            .map(|row| Track {
+                provider_id: row.0,
+                title: row.1,
+                artist: row.2,
+                album: None,
+                artwork_url: None,
+            })
+            .collect(),
+    }))
+}
+
+async fn publish_local_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ride_id): Path<Uuid>,
+    Json(request): Json<LocalCatalogRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    let claims = claims_from_headers(&headers, &state).await?;
+    let host: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM rides WHERE id=$1 AND host_id=$2 AND status='active')",
+    )
+    .bind(ride_id)
+    .bind(claims.sub)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "music catalog update failed",
+        )
+    })?;
+    if !host {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "only the active ride host can publish local tracks",
+        ));
+    }
+    if request.tracks.len() > 100 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "local catalog is limited to 100 tracks",
+        ));
+    }
+    let mut seen_ids = HashSet::with_capacity(request.tracks.len());
+    for track in &request.tracks {
+        if track.provider_id.trim().is_empty()
+            || track.provider_id.len() > 100
+            || track.title.trim().is_empty()
+            || track.title.len() > 300
+            || track.artist.trim().is_empty()
+            || track.artist.len() > 300
+        {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "invalid local track metadata",
+            ));
+        }
+        if !seen_ids.insert(track.provider_id.as_str()) {
+            return Err(error(StatusCode::BAD_REQUEST, "duplicate local track ID"));
+        }
+    }
+    let mut tx = state.pool.begin().await.map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "music catalog update failed",
+        )
+    })?;
+    sqlx::query("DELETE FROM ride_music_queue WHERE ride_id=$1 AND provider='local_device'")
+        .bind(ride_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "music catalog update failed",
+            )
+        })?;
+    sqlx::query("DELETE FROM ride_music_catalog WHERE ride_id=$1")
+        .bind(ride_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "music catalog update failed",
+            )
+        })?;
+    for track in request.tracks {
+        sqlx::query("INSERT INTO ride_music_catalog (ride_id,provider_track_id,title,artist) VALUES ($1,$2,$3,$4)")
+            .bind(ride_id).bind(track.provider_id).bind(track.title).bind(track.artist).execute(&mut *tx).await
+            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "music catalog update failed"))?;
+    }
+    tx.commit().await.map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "music catalog update failed",
+        )
+    })?;
+    let _ = state.events.send(RideEvent::MusicChanged {
+        event_id: Uuid::new_v4(),
+        occurred_at: Utc::now(),
+        ride_id,
+    });
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn add_queue_entry(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1036,6 +1173,22 @@ async fn add_queue_entry(
         || track.artist.len() > 300
     {
         return Err(error(StatusCode::BAD_REQUEST, "invalid track metadata"));
+    }
+    if request.provider != "local_device" {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "unsupported music provider; only host-selected local audio is available",
+        ));
+    }
+    let published: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_music_catalog WHERE ride_id=$1 AND provider_track_id=$2 AND title=$3 AND artist=$4)")
+        .bind(ride_id).bind(&track.provider_id).bind(&track.title).bind(&track.artist)
+        .fetch_one(&state.pool).await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "music catalog validation failed"))?;
+    if !published {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "track is not in the host's local catalog",
+        ));
     }
     let id: Uuid = sqlx::query_scalar("INSERT INTO ride_music_queue (ride_id,provider,provider_track_id,title,artist,album,artwork_url,requested_by,position) SELECT $1,$2,$3,$4,$5,$6,$7,$8,COALESCE((SELECT max(position)+1 FROM ride_music_queue WHERE ride_id=$1),1) RETURNING id")
         .bind(ride_id).bind(request.provider).bind(track.provider_id).bind(track.title).bind(track.artist)
@@ -1408,6 +1561,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/api/rides/{ride_id}/music/permissions/{participant_id}",
             post(set_music_permission),
+        )
+        .route(
+            "/api/rides/{ride_id}/music/local-catalog",
+            get(get_local_catalog).put(publish_local_catalog),
         )
         .route(
             "/api/rides/{ride_id}/music/queue",
