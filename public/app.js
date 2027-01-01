@@ -9,6 +9,10 @@
   let scannerStream = null;
   let scannerTimer = null;
   let scannerRunning = false;
+  let eventSocket = null;
+  let eventsWanted = false;
+  let reconnectTimer = null;
+  let reconnectDelay = 1000;
   let busy = false;
 
   function readGuest() {
@@ -193,11 +197,54 @@
   }
   function startPolling() {
     clearInterval(refreshTimer);
+    eventsWanted = true;
+    connectRideEvents();
     refreshTimer = setInterval(async () => {
       if (!ride) return;
       try { ride = await api(`/api/rides/${ride.id}`); renderRide(); if (activeView === 'active') await refreshMusic(); }
-      catch (error) { setNotice(`Ride update paused: ${error.message}`); }
-    }, 5000);
+      catch (error) { setNotice(`Ride sync is reconnecting: ${error.message}`); }
+    }, 15_000);
+  }
+  function stopRideEvents() {
+    eventsWanted = false;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    const socket = eventSocket;
+    eventSocket = null;
+    if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+  }
+  function connectRideEvents() {
+    if (!eventsWanted || !ride || !guest || eventSocket) return;
+    try {
+      const endpoint = new URL(`/api/rides/${ride.id}/events`, apiBase);
+      endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(endpoint, [`ridevoice-auth.${guest.session_token}`]);
+      eventSocket = socket;
+      socket.onopen = () => {
+        reconnectDelay = 1000;
+        setNotice('Live ride sync connected.', true);
+      };
+      socket.onmessage = async () => {
+        if (!ride || ride.id !== endpoint.pathname.split('/')[3]) return;
+        try {
+          ride = await api(`/api/rides/${ride.id}`);
+          renderRide();
+          if (activeView === 'active') await refreshMusic();
+        } catch (error) { setNotice(`Ride update paused: ${error.message}`); }
+      };
+      socket.onclose = () => {
+        if (eventSocket === socket) eventSocket = null;
+        if (eventsWanted && ride) {
+          setNotice('Ride sync disconnected. Reconnecting…');
+          reconnectTimer = setTimeout(connectRideEvents, reconnectDelay);
+          reconnectDelay = Math.min(reconnectDelay * 2, 30_000);
+        }
+      };
+      socket.onerror = () => socket.close();
+    } catch {
+      reconnectTimer = setTimeout(connectRideEvents, reconnectDelay);
+      reconnectDelay = Math.min(reconnectDelay * 2, 30_000);
+    }
   }
   function stopLocation() {
     if (locationWatch !== null && navigator.geolocation) navigator.geolocation.clearWatch(locationWatch);
@@ -208,7 +255,7 @@
     const endpoint = end ? `/api/rides/${ride.id}/end` : `/api/rides/${ride.id}/leave`;
     try {
       await api(endpoint, request('POST'));
-      stopLocation(); clearInterval(refreshTimer); ride = null;
+      stopLocation(); stopRideEvents(); clearInterval(refreshTimer); ride = null;
       localStorage.removeItem('rideId');
       renderRide(); navigate('home');
       setNotice(end ? 'Ride ended. Location sharing has stopped.' : 'You left the ride. Location sharing has stopped.', true);
@@ -372,7 +419,7 @@
   $('revokeSession').addEventListener('click', async () => {
     try { await api('/api/guest/session', { method: 'DELETE' }); }
     catch (error) { setNotice(`Could not revoke the server session: ${error.message}`); return; }
-    stopLocation(); clearInterval(refreshTimer); localStorage.removeItem('rideGuest'); guest = null; ride = null; showApp(); setNotice('Guest session ended on this device.', true);
+    stopLocation(); stopRideEvents(); clearInterval(refreshTimer); localStorage.removeItem('rideId'); localStorage.removeItem('rideGuest'); guest = null; ride = null; showApp(); setNotice('Guest session ended on this device.', true);
   });
 
   async function init() {

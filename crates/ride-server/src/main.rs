@@ -202,6 +202,23 @@ fn error(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Er
     )
 }
 
+fn session_token_from_headers(headers: &HeaderMap) -> Option<&str> {
+    if let Some(token) = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+    {
+        return Some(token);
+    }
+    headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .find_map(|protocol| protocol.strip_prefix("ridevoice-auth."))
+}
+
 async fn cors(request: Request<Body>, next: Next) -> Response<Body> {
     let origin = request.headers().get(header::ORIGIN).cloned();
     let configured = env::var("RIDE_ALLOWED_ORIGINS")
@@ -266,10 +283,7 @@ async fn claims_from_headers(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<Claims, (StatusCode, Json<ErrorBody>)> {
-    let value = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+    let value = session_token_from_headers(headers)
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "bearer token required"))?;
     let claims = state
         .auth
@@ -1280,6 +1294,15 @@ async fn websocket(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorBody>)> {
+    let allowed_origins = env::var("RIDE_ALLOWED_ORIGINS")
+        .unwrap_or_else(|_| "http://localhost:3000,http://127.0.0.1:3000".to_owned());
+    if headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|origin| !is_origin_allowed(&allowed_origins, Some(origin)))
+    {
+        return Err(error(StatusCode::FORBIDDEN, "web origin is not allowed"));
+    }
     let claims = claims_from_headers(&headers, &state).await?;
     let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_participants WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL)")
         .bind(ride_id).bind(claims.sub).fetch_one(&state.pool).await
@@ -1453,5 +1476,20 @@ mod tests {
         assert!(is_origin_allowed(local, Some("http://127.0.0.1:3000")));
         assert!(!is_origin_allowed(local, Some("http://localhost:3001")));
         assert!(!is_origin_allowed(local, Some("https://untrusted.example")));
+    }
+
+    #[test]
+    fn websocket_session_token_uses_a_header_not_the_url() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            header::HeaderValue::from_static("ridevoice.v1, ridevoice-auth.signed.token"),
+        );
+        assert_eq!(session_token_from_headers(&headers), Some("signed.token"));
+        headers.insert(
+            AUTHORIZATION,
+            header::HeaderValue::from_static("Bearer bearer.token"),
+        );
+        assert_eq!(session_token_from_headers(&headers), Some("bearer.token"));
     }
 }

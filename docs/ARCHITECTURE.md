@@ -35,7 +35,7 @@ Music queue, votes, permissions, commands, and playback reports are persisted. C
 
 ## WebSocket
 
-`/api/rides/{ride_id}/events` requires a bearer session token. Events have IDs and timestamps. This initial service uses an in-process Tokio broadcast channel; it does not guarantee replay after process restarts or coordinate multiple API instances.
+`/api/rides/{ride_id}/events` requires a valid guest session and an allowed web origin. Native HTTP clients use a bearer header; browser WebSocket clients send the token through a `ridevoice-auth.<token>` subprotocol header rather than a URL parameter. Events have IDs and timestamps. The web screen reconnects with backoff and keeps periodic HTTP refresh as a fallback. This initial service uses an in-process Tokio broadcast channel; it does not guarantee replay after process restarts or coordinate multiple API instances.
 
 ## Migrations
 

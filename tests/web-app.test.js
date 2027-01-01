@@ -15,6 +15,8 @@ test('group ride UI has account-free onboarding and working ride form hooks', ()
   assert.match(app, /\/api\/rides\/join/);
   assert.match(app, /BarcodeDetector/);
   assert.match(app, /getUserMedia/);
+  assert.match(app, /new WebSocket/);
+  assert.match(app, /Reconnecting/);
   assert.doesNotMatch(html, /type="password"|type="email"|Sign in|Create account/);
 });
 
