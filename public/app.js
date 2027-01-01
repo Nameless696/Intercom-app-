@@ -6,6 +6,9 @@
   let activeView = 'home';
   let refreshTimer = null;
   let locationWatch = null;
+  let scannerStream = null;
+  let scannerTimer = null;
+  let scannerRunning = false;
   let busy = false;
 
   function readGuest() {
@@ -120,6 +123,61 @@
     try { await joinWithCode($('inviteCode').value); }
     catch {}
     finally { busy = false; setBusy(button, false); }
+  });
+  function inviteFromQr(rawValue) {
+    let value = String(rawValue || '').trim();
+    try { value = new URL(value).searchParams.get('invite') || value; } catch {}
+    const code = value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return /^[A-F0-9]{16}$/.test(code) ? code : null;
+  }
+  function stopQrScanner() {
+    scannerRunning = false;
+    if (scannerTimer !== null) clearTimeout(scannerTimer);
+    scannerTimer = null;
+    scannerStream?.getTracks().forEach((track) => track.stop());
+    scannerStream = null;
+    $('scanVideo').srcObject = null;
+  }
+  $('closeScan').addEventListener('click', () => { stopQrScanner(); $('scanDialog').close(); });
+  $('scanDialog').addEventListener('cancel', stopQrScanner);
+  $('scanInvite').addEventListener('click', async () => {
+    $('joinError').textContent = '';
+    if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) {
+      $('joinError').textContent = 'Live QR scanning is not supported here. Enter the 16-character invite code instead.';
+      return;
+    }
+    let detector;
+    try { detector = new BarcodeDetector({ formats: ['qr_code'] }); }
+    catch { $('joinError').textContent = 'This browser cannot read QR codes. Enter the invite code instead.'; return; }
+    $('scanDialog').showModal();
+    $('scanMessage').textContent = 'Waiting for camera permission…';
+    try {
+      scannerStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' } } });
+      $('scanVideo').srcObject = scannerStream;
+      await $('scanVideo').play();
+      scannerRunning = true;
+      $('scanMessage').textContent = 'Point the camera at a RideVoice invitation QR.';
+      const scanFrame = async () => {
+        if (!scannerRunning) return;
+        try {
+          const results = await detector.detect($('scanVideo'));
+          for (const result of results) {
+            const code = inviteFromQr(result.rawValue);
+            if (code) {
+              $('inviteCode').value = code.match(/.{1,4}/g)?.join('-') || code;
+              $('scanMessage').textContent = 'Invite code found. Close the camera and tap Join.';
+              stopQrScanner();
+              return;
+            }
+          }
+        } catch { $('scanMessage').textContent = 'Could not read that QR. Try again or enter the code manually.'; }
+        if (scannerRunning) scannerTimer = setTimeout(scanFrame, 250);
+      };
+      scanFrame();
+    } catch (error) {
+      stopQrScanner();
+      $('scanMessage').textContent = error.name === 'NotAllowedError' ? 'Camera access was not allowed. You can still enter the invite code.' : `Camera unavailable: ${error.message}`;
+    }
   });
   $('inviteCode').addEventListener('input', () => {
     const clean = $('inviteCode').value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);

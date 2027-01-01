@@ -40,6 +40,7 @@
       <form id="joinForm" class="join-card">
         <div class="join-copy"><span class="join-symbol" aria-hidden="true">↗</span><div><strong>Got an invite?</strong><small>Enter your crew’s 16-character code.</small></div></div>
         <div class="join-entry"><input id="inviteCode" maxlength="19" autocomplete="off" placeholder="A1B2-C3D4-E5F6-7890" aria-label="Ride invitation code" required><button class="button button-light" type="submit">Join</button></div>
+        <button id="scanInvite" class="text-button scan-trigger" type="button">Scan a QR invite <span aria-hidden="true">⌖</span></button>
         <p id="joinError" class="inline-error" role="alert"></p>
       </form>
       <div class="section-row explore-prompt"><div><p class="eyebrow">MEET THE COMMUNITY</p><h2>Find your next ride</h2></div><button class="text-button" data-nav="explore" type="button">Explore <span aria-hidden="true">→</span></button></div>
@@ -88,6 +89,13 @@
       <button id="revokeSession" class="text-button revoke" type="button">End this guest session on this device</button>
     </section>
   </div>
+
+  <dialog id="scanDialog" class="scan-dialog" aria-labelledby="scanHeading">
+    <div class="scan-dialog-head"><div><p class="eyebrow">JOIN YOUR CREW</p><h2 id="scanHeading">Scan invite QR</h2></div><button id="closeScan" class="scan-close" type="button" aria-label="Close camera">×</button></div>
+    <video id="scanVideo" class="scan-video" autoplay muted playsinline></video>
+    <p id="scanMessage" class="scan-message" role="status">Point the camera at a RideVoice invite QR.</p>
+    <p class="fine-print">Camera starts only after you choose Scan. If this browser cannot scan, type the invite code instead.</p>
+  </dialog>
 
   <nav id="bottomNav" class="bottom-nav" aria-label="Main navigation" hidden>
     <button class="nav-item active" data-nav="home" aria-label="Home" type="button"><span aria-hidden="true">⌂</span><small>Home</small></button>

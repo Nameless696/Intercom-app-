@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main, rust-migration]
+  pull_request:
+    branches: [main, rust-migration]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Rust and web checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Test Rust workspace
+        run: cargo test --workspace --locked
+      - name: Check JavaScript syntax
+        run: node --check public/app.js && node --check server.js
+      - name: Test web and native codec contracts
+        run: npm test

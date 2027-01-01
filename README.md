@@ -1,15 +1,17 @@
 # RideVoice
 
+[![CI](https://github.com/Nameless696/Intercom-app-/actions/workflows/ci.yml/badge.svg?branch=rust-migration)](https://github.com/Nameless696/Intercom-app-/actions/workflows/ci.yml)
+
 RideVoice is an open-source project for motorcycle crews. The web app is moving toward account-free group rides, while the existing browser voice prototype and native Bluetooth voice prototypes remain available.
 
-> **Development status:** the guest session and ride API require PostgreSQL. The browser can load without the API, but creating or joining a group ride needs the Rust service and database running. The web map provider, QR scanner, and host music playback adapters are not yet integrated.
+> **Development status:** the guest session and ride API require PostgreSQL. The browser can load without the API, but creating or joining a group ride needs the Rust service and database running. QR image generation, web map tiles, and host music playback adapters are not yet integrated.
 
 ## What works today
 
 - Guest session with a locally stored display name; no email or password flow.
 - Rust API sessions that expire after 30 days and can be revoked.
 - Ride creation with capacity from 2 to 50, an optional public listing, music settings, and a 16-character invitation code that expires after seven days.
-- Joining by invitation code or public ride listing; invite links open with the code prefilled.
+- Joining by invitation code or public ride listing; invite links open with the code prefilled. QR scanning uses the browser's Barcode Detection API where it is available, with manual code entry as the fallback.
 - Server-checked membership, host controls, participant removal, host transfer, and database capacity enforcement.
 - Opt-in GPS updates with straight-line range estimates and freshness information.
 - Shared music queue and permission records. Playback commands require a host-device adapter, which is not included yet.

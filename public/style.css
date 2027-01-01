@@ -66,6 +66,7 @@ h3 { margin: 0; font-size: 17px; }
 .join-copy strong { font-size: 15px; }
 .join-copy small { margin-top: 2px; color: var(--muted); font-size: 12px; }
 .join-entry { display: flex; gap: 8px; }
+.scan-trigger { min-height: 44px; }
 input, textarea, select { width: 100%; min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-field); background: #111511; color: var(--ink); }
 input, select { min-height: 49px; padding: 0 14px; }
 textarea { min-height: 70px; resize: vertical; padding: 12px 14px; }
@@ -122,6 +123,13 @@ label { display: block; margin: 0 0 8px; color: #e0e4db; font-size: 13px; font-w
 .public-ride p { margin: 7px 0 12px; color: var(--muted); font-size: 12px; }
 .public-ride small { color: var(--quiet); }
 .public-ride .button { min-height: 40px; margin-top: 12px; }
+.scan-dialog { width: min(calc(100% - 28px), 420px); max-height: min(85vh, 700px); padding: 18px; overflow: auto; border: 1px solid #596451; border-radius: 25px; background: #171c18; color: var(--ink); box-shadow: 0 30px 90px #0009; }
+.scan-dialog::backdrop { background: #050705c9; backdrop-filter: blur(5px); }
+.scan-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+.scan-dialog-head .eyebrow { margin-bottom: 4px; }
+.scan-close { display: grid; width: 44px; height: 44px; place-items: center; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-soft); color: var(--ink); font-size: 25px; }
+.scan-video { display: block; width: 100%; min-height: 200px; max-height: 52vh; border-radius: 18px; background: #080a08; object-fit: cover; }
+.scan-message { min-height: 22px; margin: 12px 0 0; color: var(--muted); font-size: 12px; }
 .active-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .active-heading h1 { font-size: 36px; }
 .active-heading .lede { margin: 5px 0 0; font-size: 12px; }

@@ -204,17 +204,10 @@ fn error(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Er
 
 async fn cors(request: Request<Body>, next: Next) -> Response<Body> {
     let origin = request.headers().get(header::ORIGIN).cloned();
-    let configured = env::var("RIDE_ALLOWED_ORIGINS").unwrap_or_else(|_| "*".to_owned());
-    let origin_allowed = configured.trim() == "*"
-        || origin
-            .as_ref()
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                configured
-                    .split(',')
-                    .map(str::trim)
-                    .any(|allowed| allowed == value)
-            });
+    let configured = env::var("RIDE_ALLOWED_ORIGINS")
+        .unwrap_or_else(|_| "http://localhost:3000,http://127.0.0.1:3000".to_owned());
+    let origin_value = origin.as_ref().and_then(|value| value.to_str().ok());
+    let origin_allowed = is_origin_allowed(&configured, origin_value);
     let mut response = if request.method() == Method::OPTIONS {
         Response::builder()
             .status(StatusCode::NO_CONTENT)
@@ -248,6 +241,16 @@ async fn cors(request: Request<Body>, next: Next) -> Response<Body> {
         header::HeaderValue::from_static("600"),
     );
     response
+}
+
+fn is_origin_allowed(configured: &str, origin: Option<&str>) -> bool {
+    configured.trim() == "*"
+        || origin.is_some_and(|value| {
+            configured
+                .split(',')
+                .map(str::trim)
+                .any(|allowed| allowed == value)
+        })
 }
 
 fn map_domain_error(err: ride_domain::RideError) -> (StatusCode, Json<ErrorBody>) {
@@ -1441,5 +1444,14 @@ mod tests {
         assert!(!valid_display_name(&"x".repeat(41)));
         assert!(valid_ride_name(&"R".repeat(80)));
         assert!(!valid_ride_name("   "));
+    }
+
+    #[test]
+    fn cors_defaults_can_be_limited_to_local_web_origins() {
+        let local = "http://localhost:3000,http://127.0.0.1:3000";
+        assert!(is_origin_allowed(local, Some("http://localhost:3000")));
+        assert!(is_origin_allowed(local, Some("http://127.0.0.1:3000")));
+        assert!(!is_origin_allowed(local, Some("http://localhost:3001")));
+        assert!(!is_origin_allowed(local, Some("https://untrusted.example")));
     }
 }

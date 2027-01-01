@@ -2,7 +2,7 @@
 
 | Platform | Present in repository | Current scope | Group ride status |
 |---|---|---|---|
-| Web | HTML, CSS, JavaScript; Node static/signaling server | Guest group UI and separate browser voice prototype | Guest API integration requires PostgreSQL and the Rust API |
+| Web | HTML, CSS, JavaScript; Node static/signaling server | Guest group UI, invitation links, QR scanning where browser support exists, and separate browser voice prototype | Guest API integration requires PostgreSQL and the Rust API; QR image generation and map tiles are not included |
 | Android | Kotlin BLE prototype | Offline two-phone voice, experimental | No group API, maps, or collaborative music client |
 | iOS | Swift BLE prototype | Offline two-phone voice, experimental | No group API, maps, or collaborative music client |
 
