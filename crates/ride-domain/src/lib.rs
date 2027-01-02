@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 const EARTH_RADIUS_METERS: f64 = 6_371_008.8;
 const DEFAULT_STALE_AFTER_SECONDS: i64 = 45;
-const MAX_ACCURACY_METERS: f64 = 100.0;
+const MAX_ACCURACY_METERS: f64 = 5_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -71,7 +71,7 @@ impl LocationFix {
             || !(0.0..=MAX_ACCURACY_METERS).contains(&self.accuracy_meters)
         {
             return Err(RideError::InvalidLocation(
-                "accuracy must be between 0 and 100 meters",
+                "accuracy must be between 0 and 5000 meters",
             ));
         }
         Ok(())

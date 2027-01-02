@@ -22,6 +22,7 @@ html { min-width: 320px; scroll-behavior: smooth; background: var(--bg); }
 body { margin: 0; min-height: 100vh; color: var(--ink); background: radial-gradient(ellipse at 86% 0%, #293627 0, transparent 35rem), var(--bg); font-size: 15px; line-height: 1.5; }
 button, input, select, textarea { font: inherit; }
 button { color: inherit; cursor: pointer; }
+button:disabled { cursor: not-allowed; opacity: .5; }
 button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 [hidden] { display: none !important; }
 .app-shell { width: min(100%, 540px); min-height: 100vh; margin: 0 auto; padding: 0 22px 120px; }
@@ -99,6 +100,7 @@ label { display: block; margin: 0 0 8px; color: #e0e4db; font-size: 13px; font-w
 .form-split { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 18px; }
 .form-split > div > label { margin-bottom: 8px; }
 .form-split > div > small { display: block; margin-top: 6px; color: var(--quiet); font-size: 10px; }
+.range-custom { margin-top: 8px; min-height: 42px; font-size: 12px; }
 .number-control { display: flex; align-items: center; gap: 5px; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius-field); background: #111511; }
 .number-control button { width: 39px; height: 39px; flex: 0 0 auto; border: 0; border-radius: 11px; background: var(--surface-soft); color: var(--accent); font-size: 20px; }
 .number-control input { min-height: 39px; padding: 0; border: 0; background: transparent; text-align: center; font-weight: 750; }
@@ -167,7 +169,12 @@ label { display: block; margin: 0 0 8px; color: #e0e4db; font-size: 13px; font-w
 .member-text strong { font-size: 12px; }
 .member-text small { margin-top: 2px; color: var(--muted); font-size: 10px; }
 .member-actions { display: flex; gap: 4px; }
+.member-actions { flex-wrap: wrap; justify-content: flex-end; }
 .member-actions button { min-height: 36px; padding: 0 9px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-soft); color: var(--ink); font-size: 10px; font-weight: 700; }
+.member-range-warning { margin: 0 -8px; padding-right: 8px; padding-left: 8px; border-radius: 12px; background: #ff81770d; }
+.range-status { display: inline-block; margin-top: 5px; padding: 3px 7px; border-radius: 8px; font-size: 9px; font-weight: 750; }
+.range-warning { border: 1px solid #ff817755; background: #ff817718; color: #ff9b91; }
+.range-near { border: 1px solid #f7bf5d50; background: #f7bf5d12; color: #f5d18d; }
 .location-opt { display: flex; min-height: 68px; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0 0; padding-top: 12px; border-top: 1px solid var(--border); }
 .location-opt strong, .location-opt small { display: block; }
 .location-opt strong { font-size: 12px; }

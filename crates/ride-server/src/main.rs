@@ -568,6 +568,12 @@ async fn get_ride(
             "active ride membership required",
         ));
     }
+    sqlx::query("UPDATE ride_participants SET last_seen_at=now() WHERE ride_id=$1 AND user_id=$2 AND left_at IS NULL")
+        .bind(ride_id)
+        .bind(claims.sub)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "presence update failed"))?;
     Ok(Json(load_ride(&state.pool, ride_id).await?))
 }
 
@@ -710,9 +716,20 @@ async fn join_ride_for_user(
         if count >= i64::from(ride.0) {
             return Err(error(StatusCode::CONFLICT, "ride is full"));
         }
-        sqlx::query("INSERT INTO ride_participants (ride_id, user_id, role) VALUES ($1, $2, 'rider') ON CONFLICT (ride_id, user_id) DO UPDATE SET left_at = NULL, joined_at = now(), last_seen_at = now()")
+        sqlx::query("INSERT INTO ride_participants (ride_id, user_id, role) VALUES ($1, $2, 'rider') ON CONFLICT (ride_id, user_id) DO UPDATE SET left_at = NULL, joined_at = now(), last_seen_at = now(), location_sharing = false, music_control_allowed = false")
             .bind(ride_id).bind(user_id).execute(&mut *tx).await
             .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "join failed"))?;
+        sqlx::query("DELETE FROM participant_locations WHERE ride_id=$1 AND user_id=$2")
+            .bind(ride_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| {
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "old location cleanup failed",
+                )
+            })?;
     }
     tx.commit().await.map_err(|_| {
         error(
@@ -744,8 +761,22 @@ async fn leave_ride(
     if role == "host" {
         return Err(error(StatusCode::FORBIDDEN, "host must end the ride"));
     }
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "leave failed"))?;
     sqlx::query("UPDATE ride_participants SET left_at = now(), location_sharing = false WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL")
-        .bind(ride_id).bind(claims.sub).execute(&state.pool).await
+        .bind(ride_id).bind(claims.sub).execute(&mut *tx).await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "leave failed"))?;
+    sqlx::query("DELETE FROM participant_locations WHERE ride_id=$1 AND user_id=$2")
+        .bind(ride_id)
+        .bind(claims.sub)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "location cleanup failed"))?;
+    tx.commit()
+        .await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "leave failed"))?;
     let _ = state.events.send(RideEvent::ParticipantLeft {
         event_id: Uuid::new_v4(),
@@ -796,6 +827,12 @@ async fn remove_participant(
     if result.rows_affected() == 0 {
         return Err(error(StatusCode::NOT_FOUND, "active participant not found"));
     }
+    sqlx::query("DELETE FROM participant_locations WHERE ride_id=$1 AND user_id=$2")
+        .bind(ride_id)
+        .bind(participant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "location cleanup failed"))?;
     tx.commit().await.map_err(|_| {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -898,6 +935,16 @@ async fn end_ride(
         .execute(&mut *tx)
         .await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not close participants"))?;
+    sqlx::query("DELETE FROM participant_locations WHERE ride_id=$1")
+        .bind(ride_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not clear ride locations",
+            )
+        })?;
     sqlx::query("DELETE FROM ride_music_queue WHERE ride_id=$1")
         .bind(ride_id)
         .execute(&mut *tx)
@@ -1213,11 +1260,37 @@ async fn add_queue_entry(
     {
         return Err(error(StatusCode::BAD_REQUEST, "invalid track metadata"));
     }
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "queue update failed"))?;
+    let active_ride: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM rides WHERE id=$1 AND status='active' FOR UPDATE")
+            .bind(ride_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "queue update failed"))?;
+    if active_ride.is_none() {
+        return Err(error(StatusCode::NOT_FOUND, "active ride not found"));
+    }
+    let still_allowed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM rides r JOIN ride_participants p ON p.ride_id=r.id AND p.user_id=$2 AND p.left_at IS NULL LEFT JOIN ride_music_permissions mp ON mp.ride_id=r.id AND mp.user_id=p.user_id WHERE r.id=$1 AND r.status='active' AND r.music_enabled AND (r.host_id=$2 OR r.music_allow_all OR COALESCE(mp.can_control,false)))")
+        .bind(ride_id)
+        .bind(claims.sub)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "music permission check failed"))?;
+    if !still_allowed {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "music control is disabled or not permitted",
+        ));
+    }
     match request.provider.as_str() {
         "local_device" => {
             let published: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ride_music_catalog WHERE ride_id=$1 AND provider_track_id=$2 AND title=$3 AND artist=$4)")
                 .bind(ride_id).bind(&track.provider_id).bind(&track.title).bind(&track.artist)
-                .fetch_one(&state.pool).await
+                .fetch_one(&mut *tx).await
                 .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "music catalog validation failed"))?;
             if !published {
                 return Err(error(
@@ -1239,10 +1312,13 @@ async fn add_queue_entry(
     }
     let id: Uuid = sqlx::query_scalar("INSERT INTO ride_music_queue (ride_id,provider,provider_track_id,title,artist,album,artwork_url,requested_by,position) SELECT $1,$2,$3,$4,$5,$6,$7,$8,COALESCE((SELECT max(position)+1 FROM ride_music_queue WHERE ride_id=$1),1) RETURNING id")
         .bind(ride_id).bind(request.provider).bind(track.provider_id).bind(track.title).bind(track.artist)
-        .bind(track.album).bind(track.artwork_url).bind(claims.sub).fetch_one(&state.pool).await
+        .bind(track.album).bind(track.artwork_url).bind(claims.sub).fetch_one(&mut *tx).await
         .map_err(|err| if err.as_database_error().is_some_and(|db| db.is_unique_violation()) {
             error(StatusCode::CONFLICT, "track is already queued")
         } else { error(StatusCode::INTERNAL_SERVER_ERROR, "queue update failed") })?;
+    tx.commit()
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "queue update failed"))?;
     let _ = state.events.send(RideEvent::MusicChanged {
         event_id: Uuid::new_v4(),
         occurred_at: Utc::now(),
@@ -1312,10 +1388,7 @@ async fn remove_queue_entry(
             .await
             .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "queue removal failed"))?;
     if result.rows_affected() == 0 {
-        return Err(error(
-            StatusCode::NOT_FOUND,
-            "your queue entry was not found",
-        ));
+        return Err(error(StatusCode::NOT_FOUND, "queue entry was not found"));
     }
     let _ = state.events.send(RideEvent::MusicChanged {
         event_id: Uuid::new_v4(),

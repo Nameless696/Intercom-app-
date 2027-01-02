@@ -17,8 +17,13 @@
   const localAudioFiles = new Map();
   let localTrackHistory = [];
   let currentLocalTrackId = null;
+  let lastLocationSentAt = 0;
+  let lastLocationSentFix = null;
+  let locationUpdateInFlight = false;
   let spotifyAuth = null;
   let spotifyPoller = null;
+  let spotifyRefreshPromise = null;
+  let activeMusicProvider = 'local_device';
   let hostCommandChain = Promise.resolve();
   const spotifyConfig = window.RIDEVOICE_CONFIG || {};
 
@@ -80,16 +85,26 @@
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.access_token) throw new Error(data.error_description || data.error || 'Spotify could not authorize this app. Check its Client ID and redirect URI.');
     spotifyAuth = { accessToken: data.access_token, refreshToken: data.refresh_token, expiresAt: Date.now() + data.expires_in * 1000 };
+    activeMusicProvider = 'spotify';
   }
   async function spotifyToken() {
     if (!spotifyAuth) throw new Error('Connect the host Spotify account first.');
     if (spotifyAuth.expiresAt - Date.now() > 60_000) return spotifyAuth.accessToken;
-    if (!spotifyAuth.refreshToken) throw new Error('Spotify sign-in expired. Connect Spotify again.');
-    const response = await fetch('https://accounts.spotify.com/api/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: spotifyConfig.spotifyClientId, grant_type: 'refresh_token', refresh_token: spotifyAuth.refreshToken }) });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.access_token) { spotifyAuth = null; throw new Error(data.error_description || 'Spotify sign-in expired. Connect Spotify again.'); }
-    spotifyAuth = { accessToken: data.access_token, refreshToken: data.refresh_token || spotifyAuth.refreshToken, expiresAt: Date.now() + data.expires_in * 1000 };
-    return spotifyAuth.accessToken;
+    if (spotifyRefreshPromise) return spotifyRefreshPromise;
+    spotifyRefreshPromise = (async () => {
+      if (!spotifyAuth?.refreshToken) {
+        spotifyAuth = null;
+        showSpotifyConnected();
+        throw new Error('Spotify sign-in expired. Connect Spotify again.');
+      }
+      const response = await fetch('https://accounts.spotify.com/api/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: spotifyConfig.spotifyClientId, grant_type: 'refresh_token', refresh_token: spotifyAuth.refreshToken }) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.access_token) { spotifyAuth = null; showSpotifyConnected(); throw new Error(data.error_description || 'Spotify sign-in expired. Connect Spotify again.'); }
+      spotifyAuth = { accessToken: data.access_token, refreshToken: data.refresh_token || spotifyAuth.refreshToken, expiresAt: Date.now() + data.expires_in * 1000 };
+      return spotifyAuth.accessToken;
+    })();
+    try { return await spotifyRefreshPromise; }
+    finally { spotifyRefreshPromise = null; }
   }
   async function spotifyRequest(path, method = 'GET', payload) {
     const token = await spotifyToken();
@@ -103,7 +118,7 @@
     return response.json();
   }
   async function reportSpotifyPlayback() {
-    if (!spotifyAuth || !ride || ride.host_id !== guest?.guest_id) return;
+    if (!spotifyAuth || activeMusicProvider !== 'spotify' || !ride || ride.host_id !== guest?.guest_id) return;
     try {
       const playback = await spotifyRequest('/me/player');
       if (!playback?.item) {
@@ -119,8 +134,8 @@
   }
   function showSpotifyConnected() {
     $('disconnectSpotify').hidden = !spotifyAuth;
-    $('connectSpotify').textContent = spotifyAuth ? 'Spotify connected' : 'Connect Spotify';
-    $('connectSpotify').disabled = !!spotifyAuth;
+    $('connectSpotify').textContent = spotifyAuth ? (activeMusicProvider === 'spotify' ? 'Using Spotify' : 'Use Spotify') : 'Connect Spotify';
+    $('connectSpotify').disabled = false;
   }
   function normalizeSpotifyUri(input) {
     const value = input.trim();
@@ -196,13 +211,18 @@
     $('createError').textContent = '';
     const button = $('createSubmit');
     if (busy) return;
+    const separation = $('range').value === 'custom' ? Number($('rangeCustom').value) : Number($('range').value);
+    if (!Number.isInteger(separation) || separation < 100 || separation > 20_000) {
+      $('createError').textContent = 'Choose a custom separation from 100 to 20,000 meters.';
+      return;
+    }
     busy = true; setBusy(button, true, 'Creating your ride…');
     try {
       ride = await api('/api/rides', request('POST', {
         name: $('rideName').value.trim(),
         description: $('rideDescription').value.trim(),
         max_participants: Number($('capacity').value),
-        max_separation_meters: Number($('range').value),
+        max_separation_meters: $('range').value === 'custom' ? Number($('rangeCustom').value) : Number($('range').value),
         is_public: $('isPublic').checked,
         music_enabled: $('musicEnabled').checked,
         music_allow_all: $('allowAll').checked,
@@ -293,6 +313,7 @@
     renderRide();
     navigate('active');
     startPolling();
+    startSpotifyPolling();
     setNotice(`Joined ${ride.name}. Your crew is synced.`, true);
   }
   function startPolling() {
@@ -304,6 +325,14 @@
       try { ride = await api(`/api/rides/${ride.id}`); renderRide(); if (activeView === 'active') await refreshMusic(); }
       catch (error) { setNotice(`Ride sync is reconnecting: ${error.message}`); }
     }, 15_000);
+  }
+  function startSpotifyPolling() {
+    clearInterval(spotifyPoller);
+    spotifyPoller = null;
+    if (spotifyAuth && ride && ride.host_id === guest?.guest_id) {
+      void reportSpotifyPlayback();
+      spotifyPoller = setInterval(reportSpotifyPlayback, 15_000);
+    }
   }
   function stopRideEvents() {
     eventsWanted = false;
@@ -358,10 +387,11 @@
   }
   async function leaveRide(end = false) {
     if (!ride) return;
+    if (end && !confirm('End this ride for everyone? Location sharing and the shared music queue will stop.')) return;
     const endpoint = end ? `/api/rides/${ride.id}/end` : `/api/rides/${ride.id}/leave`;
     try {
       await api(endpoint, request('POST'));
-      stopLocation(); stopRideEvents(); clearInterval(refreshTimer); ride = null;
+      stopLocation(); stopRideEvents(); clearInterval(refreshTimer); clearInterval(spotifyPoller); spotifyPoller = null; ride = null;
       localStorage.removeItem('rideId');
       renderRide(); navigate('home');
       setNotice(end ? 'Ride ended. Location sharing has stopped.' : 'You left the ride. Location sharing has stopped.', true);
@@ -376,8 +406,14 @@
     $('capacity').value = String(next);
   }));
   $('musicEnabled').addEventListener('change', () => { $('musicAudience').hidden = !$('musicEnabled').checked; });
+  $('range').addEventListener('change', () => { $('rangeCustom').hidden = $('range').value !== 'custom'; });
 
   function formatDistance(meters) { return meters < 1000 ? `${Math.round(meters)} m` : `${(meters / 1000).toFixed(1)} km`; }
+  function mayControlMusic() {
+    if (!ride?.music_enabled || !guest) return false;
+    const me = ride.participants?.find((member) => member.id === guest.guest_id);
+    return ride.host_id === guest.guest_id || ride.music_allow_all || !!me?.music_control_allowed;
+  }
   function distance(a, b) {
     const rad = (value) => value * Math.PI / 180;
     const dLat = rad(b.latitude - a.latitude), dLon = rad(b.longitude - a.longitude);
@@ -394,6 +430,7 @@
     const count = members.length;
     const limit = ride.config.max_participants;
     const isHost = ride.host_id === guest.guest_id;
+    const maxSeparation = ride.config.max_separation_meters;
     $('homeRideState').hidden = false;
     $('homeRideState').innerHTML = `<div class="join-card"><p class="eyebrow">ACTIVE RIDE</p><strong>${esc(ride.name)}</strong><p>${count} of ${limit} riders · ${esc(host?.display_name || 'Host')} leading</p><button class="button button-light" data-open-ride type="button">Open ride</button></div>`;
     $('homeRideState').querySelector('[data-open-ride]').addEventListener('click', () => navigate('active'));
@@ -412,23 +449,40 @@
     $('musicStatus').textContent = ride.music_enabled ? 'ON' : 'OFF';
     $('musicEnabledActive').checked = !!ride.music_enabled;
     $('allowAllActive').checked = !!ride.music_allow_all;
-    const withLocation = members.filter((member) => member.location_sharing && member.last_location);
-    $('mapTitle').textContent = withLocation.length ? `${withLocation.length} rider location${withLocation.length === 1 ? '' : 's'} shared` : 'Map provider not configured';
-    $('rangeSummary').textContent = withLocation.length ? 'Distances are straight-line estimates, not road distances. Accuracy and update time are shown below.' : 'This screen has no map tiles connected yet. Shared GPS is listed with age and accuracy below; no location is fabricated.';
+    document.querySelectorAll('#musicControls [data-command]').forEach((button) => { button.disabled = !mayControlMusic(); });
+    $('musicStatus').textContent = `${ride.music_enabled ? 'ON' : 'OFF'}${isHost && spotifyAuth ? ` · ${activeMusicProvider === 'spotify' ? 'SPOTIFY' : 'LOCAL AUDIO'}` : ''}`;
+    [...$('spotifyQueueForm').elements].forEach((control) => { control.disabled = !mayControlMusic(); });
+    const withLocation = members.filter((member) => member.location_sharing && member.last_location && Date.now() - Date.parse(member.last_location.recorded_at) < 90_000);
+    $('mapTitle').textContent = withLocation.length ? `${withLocation.length} fresh rider location${withLocation.length === 1 ? '' : 's'} · map tiles not connected` : 'Map provider not configured';
+    $('rangeSummary').textContent = withLocation.length ? `Host separation limit ${formatDistance(maxSeparation)}. Distances are straight-line GPS estimates, not road distance; warnings account for reported accuracy.` : 'Live markers need a map provider. Fresh, opted-in GPS fixes can still show distance and separation status below.';
     const hostFix = host?.last_location;
+    const hostAge = hostFix ? Math.max(0, Math.floor((Date.now() - Date.parse(hostFix.recorded_at)) / 1000)) : Infinity;
+    const usableHostFix = host?.location_sharing && hostFix && hostAge < 90 ? hostFix : null;
+    const freshFixes = members.filter((member) => member.location_sharing && member.last_location && Date.now() - Date.parse(member.last_location.recorded_at) < 90_000);
+    let groupSpread = 0;
+    for (let i = 0; i < freshFixes.length; i += 1) {
+      for (let j = i + 1; j < freshFixes.length; j += 1) groupSpread = Math.max(groupSpread, distance(freshFixes[i].last_location, freshFixes[j].last_location));
+    }
+    if (freshFixes.length > 1) $('rangeSummary').textContent += ` Farthest fresh rider fixes are about ${formatDistance(groupSpread)} apart (straight-line).`;
     $('riderList').innerHTML = members.map((member) => {
       const fix = member.last_location;
       const age = fix ? Math.max(0, Math.floor((Date.now() - Date.parse(fix.recorded_at)) / 1000)) : null;
-      const fromHost = fix && hostFix ? `${formatDistance(distance(hostFix, fix))} from host` : 'Location unavailable';
+      const fromHost = member.location_sharing && fix && usableHostFix && age < 90 ? `${formatDistance(distance(usableHostFix, fix))} from host` : 'Location unavailable';
       const locationLabel = member.location_sharing && fix ? `${fromHost} · ${age < 90 ? `${age}s ago` : `stale ${Math.floor(age / 60)}m`} · ±${Math.round(fix.accuracy_meters)}m` : 'Location off';
+      const separation = member.id !== host?.id && member.location_sharing && fix && usableHostFix && age < 90 ? distance(usableHostFix, fix) : null;
+      const uncertainty = separation === null ? 0 : fix.accuracy_meters + usableHostFix.accuracy_meters;
+      const rangeExceeded = separation !== null && separation - uncertainty > maxSeparation;
+      const nearLimit = separation !== null && !rangeExceeded && separation + uncertainty > maxSeparation;
+      const rangeLabel = rangeExceeded ? `<span class="range-status range-warning">Beyond ${formatDistance(maxSeparation)} range</span>` : nearLimit ? '<span class="range-status range-near">Near range limit · GPS uncertain</span>' : '';
       const actions = isHost && member.id !== guest.guest_id ? `<div class="member-actions"><button data-permission="${member.id}" data-allowed="${!member.music_control_allowed}" type="button">${member.music_control_allowed ? 'Revoke music' : 'Allow music'}</button><button data-transfer="${member.id}" type="button">Make host</button><button data-remove="${member.id}" type="button">Remove</button></div>` : '';
-      return `<div class="member"><div class="member-main"><span class="member-avatar">${esc(initials(member.display_name))}</span><div class="member-text"><strong>${esc(member.display_name)}${member.role === 'Host' ? ' · Host' : ''}</strong><small>${member.connected ? 'Online' : 'Offline'} · ${esc(locationLabel)}</small></div></div>${actions}</div>`;
+      return `<div class="member${rangeExceeded ? ' member-range-warning' : ''}"><div class="member-main"><span class="member-avatar">${esc(initials(member.display_name))}</span><div class="member-text"><strong>${esc(member.display_name)}${member.role === 'Host' ? ' · Host' : ''}</strong><small>${member.connected ? 'Online' : 'Offline'} · ${esc(locationLabel)}</small>${rangeLabel}</div></div>${actions}</div>`;
     }).join('') || '<p class="fine-print">No riders have joined yet.</p>';
     document.querySelectorAll('[data-permission]').forEach((button) => button.addEventListener('click', async () => {
       try { await api(`/api/rides/${ride.id}/music/permissions/${button.dataset.permission}`, request('POST', { allowed: button.dataset.allowed === 'true' })); ride = await api(`/api/rides/${ride.id}`); renderRide(); }
       catch (error) { setNotice(error.message); }
     }));
     document.querySelectorAll('[data-remove]').forEach((button) => button.addEventListener('click', async () => {
+      if (!confirm('Remove this rider from the active ride?')) return;
       try { await api(`/api/rides/${ride.id}/participants/${button.dataset.remove}`, { method: 'DELETE' }); ride = await api(`/api/rides/${ride.id}`); renderRide(); }
       catch (error) { setNotice(error.message); }
     }));
@@ -454,17 +508,39 @@
   $('shareLocation').addEventListener('change', async () => {
     if (!ride) return;
     const enabled = $('shareLocation').checked;
+    if (enabled && !navigator.geolocation) {
+      $('shareLocation').checked = false;
+      setNotice('Location is not supported by this browser.');
+      return;
+    }
     try {
       await api(`/api/rides/${ride.id}/location`, request('POST', { enabled, fix: null }));
-      if (!enabled) { stopLocation(); ride = await api(`/api/rides/${ride.id}`); renderRide(); return; }
-      if (!navigator.geolocation) throw new Error('Location is not supported by this browser.');
+      if (!enabled) { stopLocation(); lastLocationSentAt = 0; lastLocationSentFix = null; ride = await api(`/api/rides/${ride.id}`); renderRide(); return; }
       locationWatch = navigator.geolocation.watchPosition(async (position) => {
         if (!ride || !$('shareLocation').checked) return;
+        const now = Date.now();
+        const candidate = { latitude: position.coords.latitude, longitude: position.coords.longitude, accuracy_meters: position.coords.accuracy, recorded_at: new Date(position.timestamp).toISOString() };
+        const movedMeters = lastLocationSentFix ? distance(lastLocationSentFix, candidate) : Infinity;
+        const minimumInterval = movedMeters > 150 ? 5_000 : 10_000;
+        if (locationUpdateInFlight || now - lastLocationSentAt < minimumInterval) return;
+        locationUpdateInFlight = true;
         try {
-          await api(`/api/rides/${ride.id}/location`, request('POST', { enabled: true, fix: { latitude: position.coords.latitude, longitude: position.coords.longitude, accuracy_meters: position.coords.accuracy, recorded_at: new Date(position.timestamp).toISOString() } }));
+          await api(`/api/rides/${ride.id}/location`, request('POST', { enabled: true, fix: candidate }));
+          lastLocationSentAt = now; lastLocationSentFix = candidate;
         } catch (error) { setNotice(`Location update paused: ${error.message}`); }
-      }, (error) => { $('shareLocation').checked = false; setNotice(`Location unavailable: ${error.message}`); }, { enableHighAccuracy: false, maximumAge: 10_000, timeout: 20_000 });
-    } catch (error) { $('shareLocation').checked = false; setNotice(error.message); }
+        finally { locationUpdateInFlight = false; }
+      }, (error) => {
+        $('shareLocation').checked = false;
+        stopLocation();
+        void api(`/api/rides/${ride.id}/location`, request('POST', { enabled: false, fix: null })).catch(() => {});
+        setNotice(`Location unavailable: ${error.message}`);
+      }, { enableHighAccuracy: false, maximumAge: 10_000, timeout: 20_000 });
+    } catch (error) {
+      $('shareLocation').checked = false;
+      stopLocation();
+      if (enabled) void api(`/api/rides/${ride.id}/location`, request('POST', { enabled: false, fix: null })).catch(() => {});
+      setNotice(error.message);
+    }
   });
 
   $('musicEnabledActive').addEventListener('change', () => { $('musicStatus').textContent = $('musicEnabledActive').checked ? 'ON · UNSAVED' : 'OFF · UNSAVED'; });
@@ -508,15 +584,24 @@
     try { await playLocalTrack(tracks[0][0]); }
     catch (error) { $('musicError').textContent = `Browser could not start audio: ${error.message}`; }
   });
-  $('hostAudio').addEventListener('ended', () => { void handleLocalMusicCommand('Next').catch((error) => { $('musicError').textContent = error.message; }); });
+  $('hostAudio').addEventListener('ended', () => { void dispatchHostMusicCommand('Next').catch((error) => { $('musicError').textContent = error.message; }); });
   $('hostAudio').addEventListener('play', () => { void reportLocalPlayback('Playing'); });
   $('hostAudio').addEventListener('pause', () => { if ($('hostAudio').src) void reportLocalPlayback('Paused'); });
   $('connectSpotify').addEventListener('click', async () => {
-    try { await beginSpotifyConnect(); }
+    try {
+      if (spotifyAuth) {
+        activeMusicProvider = 'spotify';
+        $('hostAudio').pause();
+        showSpotifyConnected();
+        await reportSpotifyPlayback();
+        setNotice('Ride controls now use Spotify on the host device.', true);
+      } else await beginSpotifyConnect();
+    }
     catch (error) { $('spotifyStatus').textContent = error.message; }
   });
   $('disconnectSpotify').addEventListener('click', () => {
     spotifyAuth = null;
+    activeMusicProvider = 'local_device';
     clearInterval(spotifyPoller);
     spotifyPoller = null;
     showSpotifyConnected();
@@ -535,6 +620,9 @@
   async function playLocalTrack(trackId) {
     const local = localAudioFiles.get(trackId);
     if (!local) throw new Error('This file is not loaded on the host device. The host must select it again after reconnecting.');
+    if (activeMusicProvider === 'spotify' && spotifyAuth) await spotifyRequest('/me/player/pause', 'PUT');
+    activeMusicProvider = 'local_device';
+    showSpotifyConnected();
     const player = $('hostAudio');
     if (currentLocalTrackId !== trackId) {
       if (currentLocalTrackId) localTrackHistory.push(currentLocalTrackId);
@@ -544,7 +632,7 @@
     await reportLocalPlayback('Playing');
   }
   async function reportLocalPlayback(state) {
-    if (!ride || ride.host_id !== guest.guest_id || !ride.music_enabled) return;
+    if (activeMusicProvider !== 'local_device' || !ride || ride.host_id !== guest.guest_id || !ride.music_enabled) return;
     const local = localAudioFiles.get(currentLocalTrackId);
     try { await api(`/api/rides/${ride.id}/music/playback`, request('POST', { provider: 'local_device', state, current_track: local ? { provider_id: currentLocalTrackId, title: local.title, artist: local.artist, album: null, artwork_url: null } : null, position_ms: Math.round($('hostAudio').currentTime * 1000) })); }
     catch (error) { $('musicError').textContent = `Playback status not shared: ${error.message}`; }
@@ -556,7 +644,11 @@
     if (command === 'SeekTo') return;
     const queue = await api(`/api/rides/${ride.id}/music/queue`);
     const entries = queue.entries.filter((entry) => entry.track && localAudioFiles.has(entry.track.provider_id));
-    if (command === 'Previous' && localTrackHistory.length) { await playLocalTrack(localTrackHistory.pop()); return; }
+    if (command === 'Previous') {
+      if (localTrackHistory.length) { await playLocalTrack(localTrackHistory.pop()); return; }
+      if (currentLocalTrackId) { player.currentTime = 0; await player.play(); return; }
+      throw new Error('There is no previous local track yet.');
+    }
     const next = entries.find((entry) => entry.track.provider_id !== currentLocalTrackId) || entries[0];
     if (!next) throw new Error('No queued track is loaded on the host device. Ask the host to select its audio files again.');
     await playLocalTrack(next.track.provider_id);
@@ -565,6 +657,9 @@
   }
   async function handleSpotifyMusicCommand(command) {
     if (!spotifyAuth) throw new Error('The host needs to connect Spotify first.');
+    activeMusicProvider = 'spotify';
+    showSpotifyConnected();
+    if (!$('hostAudio').paused) $('hostAudio').pause();
     if (command === 'Pause') await spotifyRequest('/me/player/pause', 'PUT');
     else if (command === 'Play') await spotifyRequest('/me/player/play', 'PUT');
     else if (command === 'Previous') await spotifyRequest('/me/player/previous', 'POST');
@@ -579,7 +674,7 @@
     await reportSpotifyPlayback();
   }
   function dispatchHostMusicCommand(command) {
-    const action = hostCommandChain.then(() => spotifyAuth ? handleSpotifyMusicCommand(command) : handleLocalMusicCommand(command));
+    const action = hostCommandChain.then(() => activeMusicProvider === 'spotify' && spotifyAuth ? handleSpotifyMusicCommand(command) : handleLocalMusicCommand(command));
     hostCommandChain = action.catch(() => {});
     return action;
   }
@@ -588,16 +683,22 @@
     try {
       const queue = await api(`/api/rides/${ride.id}/music/queue`);
       const catalog = await api(`/api/rides/${ride.id}/music/local-catalog`);
-      $('localCatalog').innerHTML = catalog.tracks.length ? catalog.tracks.map((track) => `<div class="member"><div class="member-text"><strong>${esc(track.title)}</strong><small>${esc(track.artist)} · local to host</small></div><button class="text-button" data-add-track="${esc(track.provider_id)}" type="button">Add</button></div>`).join('') : '<p class="fine-print">The host has not shared a local track catalog.</p>';
+      const canControl = mayControlMusic();
+      $('localCatalog').innerHTML = catalog.tracks.length ? catalog.tracks.map((track) => `<div class="member"><div class="member-text"><strong>${esc(track.title)}</strong><small>${esc(track.artist)} · local to host</small></div><button class="text-button" data-add-track="${esc(track.provider_id)}" type="button" ${canControl ? '' : 'disabled'}>Add</button></div>`).join('') : '<p class="fine-print">The host has not shared a local track catalog.</p>';
       document.querySelectorAll('[data-add-track]').forEach((button) => button.addEventListener('click', async () => {
         const track = catalog.tracks.find((item) => item.provider_id === button.dataset.addTrack);
         try { await api(`/api/rides/${ride.id}/music/queue`, request('POST', { provider: 'local_device', track })); await refreshMusic(); setNotice('Added to the shared queue.', true); }
         catch (error) { $('musicError').textContent = error.message; }
       }));
-      $('queueList').innerHTML = queue.entries.length ? queue.entries.map((entry) => { const spotifyUrl = spotifyTrackUrl(entry.track.provider_id); return `<div class="member"><div class="member-text"><strong>${esc(entry.track.title)}</strong><small>${esc(entry.track.artist)} · requested by ${esc(entry.requester_name)} · ${entry.votes} votes</small>${spotifyUrl ? `<a class="spotify-track-link" href="${esc(spotifyUrl)}" target="_blank" rel="noreferrer">Spotify ↗</a>` : ''}</div><button class="text-button" data-vote="${entry.id}" type="button">Vote ↑</button></div>`; }).join('') : '<p class="fine-print">Queue is empty. Add a track from the host catalog.</p>';
+      $('queueList').innerHTML = queue.entries.length ? queue.entries.map((entry) => { const spotifyUrl = spotifyTrackUrl(entry.track.provider_id); const canRemove = canControl && (ride.host_id === guest.guest_id || entry.requested_by === guest.guest_id); return `<div class="member"><div class="member-text"><strong>${esc(entry.track.title)}</strong><small>${esc(entry.track.artist)} · requested by ${esc(entry.requester_name)} · ${entry.votes} votes</small>${spotifyUrl ? `<a class="spotify-track-link" href="${esc(spotifyUrl)}" target="_blank" rel="noreferrer">Spotify ↗</a>` : ''}</div><div class="member-actions"><button class="text-button" data-vote="${entry.id}" type="button" ${canControl ? '' : 'disabled'}>Vote ↑</button>${canRemove ? `<button class="text-button" data-remove-queue="${entry.id}" type="button">Remove</button>` : ''}</div></div>`; }).join('') : '<p class="fine-print">Queue is empty. Add a track from the host catalog.</p>';
       document.querySelectorAll('[data-vote]').forEach((button) => button.addEventListener('click', async () => {
         try { await api(`/api/rides/${ride.id}/music/vote`, request('POST', { entry_id: button.dataset.vote })); await refreshMusic(); }
         catch (error) { $('musicError').textContent = error.message; }
+      }));
+      document.querySelectorAll('[data-remove-queue]').forEach((button) => button.addEventListener('click', async () => {
+        button.disabled = true;
+        try { await api(`/api/rides/${ride.id}/music/queue/${button.dataset.removeQueue}`, { method: 'DELETE' }); await refreshMusic(); }
+        catch (error) { button.disabled = false; $('musicError').textContent = error.message; }
       }));
       try {
         const playback = await api(`/api/rides/${ride.id}/music/playback`);
@@ -648,7 +749,7 @@
     if (guest) {
       const rideId = new URLSearchParams(location.search).get('ride') || localStorage.getItem('rideId');
       if (rideId) {
-        try { ride = await api(`/api/rides/${rideId}`); renderRide(); navigate('active'); startPolling(); if (spotifyAuth && ride.host_id === guest.guest_id) { await reportSpotifyPlayback(); spotifyPoller = setInterval(reportSpotifyPlayback, 15_000); } }
+        try { ride = await api(`/api/rides/${rideId}`); renderRide(); navigate('active'); startPolling(); startSpotifyPolling(); }
         catch (error) { localStorage.removeItem('rideId'); setNotice(`Could not restore ride: ${error.message}`); }
       }
     } else {
